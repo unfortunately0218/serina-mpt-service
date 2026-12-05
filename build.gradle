@@ -1,0 +1,118 @@
+plugins {
+    id 'org.jetbrains.kotlin.jvm' version '2.2.21'
+    id 'org.jetbrains.kotlin.plugin.spring' version '2.2.21'
+    id 'org.springframework.boot' version '4.0.5'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+
+group = 'com.soofashion'
+version = '1.2.0'
+description = 'mpts'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    maven { url 'https://maven.aliyun.com/repository/public' }
+    maven { url 'https://maven.aliyun.com/repository/google' }
+    maven { url 'https://maven.aliyun.com/repository/jcenter' }
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+    implementation 'org.springframework.boot:spring-boot-starter-data-redis'
+    implementation 'org.springframework.boot:spring-boot-starter-mail'
+    implementation 'org.jetbrains.kotlin:kotlin-reflect'
+    implementation 'tools.jackson.module:jackson-module-kotlin'
+    implementation 'tools.jackson.core:jackson-databind'
+    compileOnly 'org.projectlombok:lombok'
+    developmentOnly 'org.springframework.boot:spring-boot-devtools'
+    runtimeOnly 'com.mysql:mysql-connector-j'
+    annotationProcessor 'org.projectlombok:lombok'
+    testImplementation 'org.springframework.boot:spring-boot-starter-jdbc-test'
+    testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
+    testImplementation 'org.jetbrains.kotlin:kotlin-test-junit5'
+    testCompileOnly 'org.projectlombok:lombok'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testAnnotationProcessor 'org.projectlombok:lombok'
+    implementation 'org.springframework.boot:spring-boot-starter-security'
+    implementation 'org.springframework.security:spring-security-crypto'
+    // Spring Boot 4：原 spring-boot-starter-aop 已更名为 spring-boot-starter-aspectj
+    // （官方 starter，内含 spring-aop + aspectjweaver，确保进入 DevTools Base ClassLoader）
+    implementation 'org.springframework.boot:spring-boot-starter-aspectj'
+
+    // Source: https://mvnrepository.com/artifact/com.baomidou/mybatis-plus
+    implementation 'com.baomidou:mybatis-plus:3.5.16'
+
+    // Source: https://mvnrepository.com/artifact/com.baomidou/mybatis-plus-boot-starter
+    implementation 'com.baomidou:mybatis-plus-spring-boot4-starter:3.5.16'
+
+    // 分页插件（3.5.9+ 起 PaginationInnerInterceptor 独立在 jsqlparser 模块）
+    implementation 'com.baomidou:mybatis-plus-jsqlparser:3.5.16'
+
+    // Excel 解析（商品资料导入）
+    implementation 'org.apache.poi:poi-ooxml:5.3.0'
+
+    // PDF 文本提取（AI 聊天附件）
+    implementation 'org.apache.pdfbox:pdfbox:2.0.31'
+
+    // 文件存储 - 阿里云 OSS
+    implementation 'com.aliyun.oss:aliyun-sdk-oss:3.18.3'
+
+    // 文件存储 - 腾讯云 COS
+    implementation 'com.qcloud:cos_api:5.6.241'
+
+    // Source: https://mvnrepository.com/artifact/com.alibaba/druid-spring-boot-starter
+    implementation 'com.alibaba:druid-spring-boot-starter:1.2.28'
+
+    // Source: https://mvnrepository.com/artifact/commons-codec/commons-codec
+    implementation 'commons-codec:commons-codec:1.22.0'
+
+    // Source: https://mvnrepository.com/artifact/cn.hutool/hutool-all
+    implementation 'cn.hutool:hutool-all:5.8.44'
+
+    // Source: https://mvnrepository.com/artifact/com.auth0/java-jwt
+    implementation 'com.auth0:java-jwt:4.5.2'
+
+    // Source: https://mvnrepository.com/artifact/com.aliyun/alibabacloud-dysmsapi20170525
+    implementation 'com.aliyun:alibabacloud-dysmsapi20170525:4.0.10'
+
+    // Source: https://mvnrepository.com/artifact/com.aliyun/alibabacloud-dm20151123
+    implementation 'com.aliyun:alibabacloud-dm20151123:1.0.45'
+
+    // Source: https://mvnrepository.com/artifact/com.volcengine/volc-sdk-java
+    implementation 'com.volcengine:volc-sdk-java:1.0.272'
+
+    // Source: https://mvnrepository.com/artifact/com.tencentcloudapi/tencentcloud-sdk-java
+    implementation 'com.tencentcloudapi:tencentcloud-sdk-java:3.1.1475'
+
+    // 支付宝电脑网站支付 SDK（RSA2 验签 / 交易查询）
+    implementation 'com.alipay.sdk:alipay-sdk-java:4.39.281.ALL'
+
+    // 微信支付 APIv3 SDK（Native 下单 / 平台证书自动下载验签 / AES-GCM 回调解密）
+    implementation 'com.github.wechatpay-apiv3:wechatpay-java:0.2.12'
+
+    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2"
+}
+
+kotlin {
+    compilerOptions {
+        freeCompilerArgs.addAll '-Xjsr305=strict', '-Xannotation-default-target=param-property'
+    }
+}
+
+// 把工程版本号写入 application.properties，供 /api/site/info 返回后端版本
+tasks.named('processResources') {
+    filesMatching('application.properties') {
+        filter(org.apache.tools.ant.filters.ReplaceTokens, tokens: ['app.version': project.version.toString()])
+    }
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}

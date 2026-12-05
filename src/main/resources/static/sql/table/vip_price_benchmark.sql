@@ -1,0 +1,26 @@
+-- 唯品会平台对标价（平台导出文件，货号 + 价格等级维度；日常活动没有对标价）
+CREATE TABLE IF NOT EXISTS `vip_price_benchmark` (
+    `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `msn` VARCHAR(64) NOT NULL COMMENT '货号',
+    `osn` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '款号',
+    `level` TINYINT NOT NULL DEFAULT 1 COMMENT '价格等级：1日常活动 2黄金等级 3白金等级 4超白金new 5特批活动（导入时选择）',
+    `coefficient` DECIMAL(6, 4) NULL COMMENT '对标价系数（平台导出，上一次活动使用，仅记录）',
+    `benchmark_price` DECIMAL(12, 2) NULL COMMENT '该等级的平台对标价',
+    `hist_market_price` DECIMAL(12, 2) NULL COMMENT '历史市场价',
+    `hist_vip_price` DECIMAL(12, 2) NULL COMMENT '历史唯品价',
+    `hist_low_price` DECIMAL(12, 2) NULL COMMENT '历史最低价',
+    `hist_low_time` DATETIME NULL COMMENT '历史最低价时间',
+    `activity_id` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '单品活动ID',
+    `activity_name` VARCHAR(255) NOT NULL DEFAULT '' COMMENT '单品活动名称',
+    `activity_start_time` DATETIME NULL COMMENT '单品活动开始时间',
+    `activity_end_time` DATETIME NULL COMMENT '单品活动结束时间',
+    `activity_type` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '单品活动规划类型',
+    `source_file` VARCHAR(255) NOT NULL DEFAULT '' COMMENT '导入文件名',
+    `create_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `update_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    `creator` VARCHAR(64) NOT NULL DEFAULT 'system' COMMENT '操作人',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_msn_level` (`msn`, `level`),
+    KEY `idx_osn` (`osn`),
+    KEY `idx_level` (`level`)
+) ENGINE = InnoDB AUTO_INCREMENT = 1000000 DEFAULT CHARSET = utf8mb4 COMMENT = '唯品会平台对标价（货号 + 等级）';

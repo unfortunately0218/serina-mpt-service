@@ -1,0 +1,35 @@
+-- 拼多多日销数据
+-- 导入策略：按业务唯一键 upsert（存在即更新，不存在则新增）。
+
+CREATE TABLE IF NOT EXISTS `pdd_daily_sales` (
+    `id`         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `stat_date`  DATE         NOT NULL COMMENT '统计日期',
+    `net_visitors`            INT DEFAULT NULL COMMENT '净访客',
+    `sales_amount`            DECIMAL(18,2) DEFAULT NULL COMMENT '销售额',
+    `order_count`             INT DEFAULT NULL COMMENT '成交订单数',
+    `buyer_count`             INT DEFAULT NULL COMMENT '成交买家数',
+    `visitors`                INT DEFAULT NULL COMMENT '访客',
+    `favorite_count`          INT DEFAULT NULL COMMENT '收藏数',
+    `favorite_rate`           DECIMAL(9,4) DEFAULT NULL COMMENT '收藏率',
+    `uv_value`                DECIMAL(18,4) DEFAULT NULL COMMENT 'UV',
+    `supplement_amount`       DECIMAL(18,2) DEFAULT NULL COMMENT '补单金额',
+    `refund_amount`           DECIMAL(18,2) DEFAULT NULL COMMENT '退款金额',
+    `avg_order_value`         DECIMAL(18,4) DEFAULT NULL COMMENT '客单价',
+    `total_cost`              DECIMAL(18,2) DEFAULT NULL COMMENT '总花费',
+    `total_deal`              DECIMAL(18,2) DEFAULT NULL COMMENT '总成交',
+    `deal_ratio`              DECIMAL(9,4) DEFAULT NULL COMMENT '成交占比',
+    `output_ratio`            DECIMAL(18,4) DEFAULT NULL COMMENT '产出比',
+    `pay_conversion_rate`     DECIMAL(9,4) DEFAULT NULL COMMENT '支付转化率',
+    `deal_conversion_rate`    DECIMAL(9,4) DEFAULT NULL COMMENT '成交转化率',
+    `net_income`              DECIMAL(18,2) DEFAULT NULL COMMENT '实收',
+    `refund_rate`             DECIMAL(9,4) DEFAULT NULL COMMENT '退款率',
+    `refund_orders`           INT DEFAULT NULL COMMENT '退款单数',
+    `rough_ship_orders`       INT DEFAULT NULL COMMENT '粗算实发单数',
+    `supplement_qty`          INT DEFAULT NULL COMMENT '补单数量',
+    `sales_qty`               INT DEFAULT NULL COMMENT '销售件数',
+    `conversion_rate`         DECIMAL(9,4) DEFAULT NULL COMMENT '转化率',
+    `created_at` DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at` DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_stat_date` (`stat_date`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='拼多多日销数据';

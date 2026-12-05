@@ -1,0 +1,23 @@
+create table if not exists product_sku(
+    id bigint auto_increment primary key comment 'SKU ID',
+    osn varchar(64) not null comment '款号',
+    msn varchar(128) default null comment '货号',
+    product_code varchar(32) default null comment '商品ID(MID，货号级)',
+    sku_id varchar(64) default null comment 'SKU-ID(尺码ID)',
+    barcode varchar(32) not null comment '条码(全局唯一)',
+    color varchar(32) not null default '' comment '颜色(规格维度1)',
+    size varchar(32) not null default '' comment '尺码(规格维度2)',
+    market_price decimal(10, 2) not null default 0 comment '市场价',
+    sale_price decimal(10, 2) not null default 0 comment '销售价',
+    cost_price decimal(10, 2) default null comment '含税成本(SKU维度)',
+    floor_price decimal(10, 2) default null comment '唯品会底价(SKU维度)',
+    stock int not null default 0 comment '库存',
+    locked_stock int not null default 0 comment '锁定库存(已下单未发货)',
+    status tinyint(1) not null default 1 comment '状态(1-启用，0-停用)',
+    create_time datetime default current_timestamp comment '创建时间',
+    update_time datetime default current_timestamp on update current_timestamp comment '更新时间',
+    creator varchar(32) default 'system' comment '创建人',
+    unique key uk_barcode(barcode),
+    unique key uk_osn_color_size(osn, color, size),
+    index idx_osn_msn(osn, msn)
+) engine=innodb auto_increment=10000000 comment 'SKU表(规格=颜色+尺码)';

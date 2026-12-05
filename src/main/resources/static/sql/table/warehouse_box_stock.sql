@@ -1,0 +1,42 @@
+-- 箱及仓位库存（仓库导出的库存快照）
+-- 导入策略：整表覆盖（校验全部通过后先清空再批量写入），保留最近一次导出的完整快照。
+-- 业务唯一键：UK(系统箱号, 商品编码)，用于防止同一快照内重复行。
+
+CREATE TABLE IF NOT EXISTS `warehouse_box_stock` (
+    `id`                    BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `stock_type`            VARCHAR(32)   NOT NULL DEFAULT '' COMMENT '库存类型（仓位/箱/暂存位）',
+    `box_no`                VARCHAR(128)  DEFAULT NULL COMMENT '箱号',
+    `product_code`          VARCHAR(64)   NOT NULL COMMENT '商品编码',
+    `national_code`         VARCHAR(64)   DEFAULT NULL COMMENT '国标码',
+    `style_code`            VARCHAR(64)   DEFAULT NULL COMMENT '款式编码',
+    `supplier_style_no`     VARCHAR(128)  DEFAULT NULL COMMENT '供应商商品款号',
+    `supplier_product_code` VARCHAR(128)  DEFAULT NULL COMMENT '供应商商品编码',
+    `product_name`          VARCHAR(255)  NOT NULL DEFAULT '' COMMENT '名称',
+    `product_tag`           VARCHAR(64)   DEFAULT NULL COMMENT '商品标签',
+    `color_spec`            VARCHAR(255)  DEFAULT NULL COMMENT '颜色及规格',
+    `quantity`              INT           NOT NULL DEFAULT 0 COMMENT '数量',
+    `total_volume`          DECIMAL(16,2) DEFAULT NULL COMMENT '总体积(cm³)',
+    `reserved_qty`          INT           NOT NULL DEFAULT 0 COMMENT '批次预占数',
+    `standard_box_qty`      INT           DEFAULT NULL COMMENT '标准装箱数',
+    `location`              VARCHAR(64)   DEFAULT NULL COMMENT '仓位',
+    `location_group`        VARCHAR(64)   DEFAULT NULL COMMENT '仓位分组',
+    `warehouse_name`        VARCHAR(128)  NOT NULL DEFAULT '' COMMENT '所在仓库',
+    `source_created_at`     DATETIME      DEFAULT NULL COMMENT '创建日期（来源系统）',
+    `source_creator`        VARCHAR(64)   DEFAULT NULL COMMENT '创建人（来源系统）',
+    `source_modified_at`    DATETIME      DEFAULT NULL COMMENT '修改日期（来源系统）',
+    `bound_outbound_no`     VARCHAR(64)   DEFAULT NULL COMMENT '绑定出库单号',
+    `unit_price`            DECIMAL(12,2) DEFAULT NULL COMMENT '单价',
+    `amount`                DECIMAL(14,2) DEFAULT NULL COMMENT '金额',
+    `supplier_name`         VARCHAR(128)  DEFAULT NULL COMMENT '普通商品资料供应商',
+    `system_box_no`         VARCHAR(64)   NOT NULL COMMENT '系统箱号',
+    `batch_no`              VARCHAR(48)   NOT NULL COMMENT '导入批次号',
+    `imported_at`           DATETIME      NOT NULL COMMENT '导入时间',
+    `imported_by`           VARCHAR(64)   NOT NULL COMMENT '导入人',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_system_box_product` (`system_box_no`, `product_code`),
+    KEY `idx_product_code` (`product_code`),
+    KEY `idx_style_code` (`style_code`),
+    KEY `idx_location` (`location`),
+    KEY `idx_warehouse_name` (`warehouse_name`),
+    KEY `idx_batch_no` (`batch_no`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='箱及仓位库存';
