@@ -10,6 +10,7 @@ import org.apache.poi.xssf.eventusermodel.XSSFSheetXMLHandler
 import org.apache.poi.xssf.usermodel.XSSFComment
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
 import org.slf4j.LoggerFactory
+import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.stereotype.Service
 import org.springframework.web.multipart.MultipartFile
@@ -54,7 +55,8 @@ class JstOrderImportService(
 
         val flush: () -> Unit = {
             if (batch.isNotEmpty()) {
-                upsertBatch(batch)
+                // 整批失败时逐行重试，避免一条脏数据让整份文件导入失败
+                skippedRows += upsertBatch(batch, errors)
                 batch.clear()
             }
         }
@@ -195,12 +197,37 @@ class JstOrderImportService(
     }
 
     /**
+     * 批量写入，整批失败时退化为逐行写入。
+     *
+     * 返回写入失败的行数，失败明细追加到 errors（如单行数值越界、日期非法）。
+     */
+    private fun upsertBatch(rows: List<JstOrderEntity>, errors: MutableList<String>): Int {
+        if (rows.isEmpty()) return 0
+        return try {
+            executeBatch(rows)
+            0
+        } catch (e: DataIntegrityViolationException) {
+            log.warn("聚水潭订单批量写入失败，改为逐行写入：{}", rootMessage(e))
+            var failed = 0
+            rows.forEach { row ->
+                runCatching { executeBatch(listOf(row)) }.onFailure { ex ->
+                    failed++
+                    if (errors.size < MAX_ERRORS) {
+                        errors += "子订单 ${row.subOrderNo}：${rootMessage(ex)}"
+                    }
+                }
+            }
+            failed
+        }
+    }
+
+    /**
      * 一条 INSERT 携带多行 VALUES。
      *
      * JDBC 未开 rewriteBatchedStatements 时 batchUpdate 是逐条 execute，
      * 50 万行会变成 50 万次网络往返；这里主动拼多值 SQL，把往返次数降到千级。
      */
-    private fun upsertBatch(rows: List<JstOrderEntity>) {
+    private fun executeBatch(rows: List<JstOrderEntity>) {
         if (rows.isEmpty()) return
         val now = LocalDateTime.now()
         val sql = buildString {
@@ -213,36 +240,48 @@ class JstOrderImportService(
         }
         val args = ArrayList<Any?>(rows.size * PLACEHOLDER_COUNT)
         rows.forEach { row ->
-            args.add(row.internalOrderNo)
-            args.add(row.onlineOrderNo)
-            args.add(row.shopCode)
-            args.add(row.shopName)
-            args.add(row.shopShortName)
+            // 聚水潭导出里偶有单元格内容超出列宽（如买家帐号整段备注），按列宽截断，避免整批写入失败
+            args.add(clip(row.internalOrderNo, 64))
+            args.add(clip(row.onlineOrderNo, 2000))
+            args.add(clip(row.shopCode, 64))
+            args.add(clip(row.shopName, 128))
+            args.add(clip(row.shopShortName, 128))
             args.add(row.orderTime)
-            args.add(row.buyerAccount)
-            args.add(row.status)
-            args.add(row.platformSite)
+            args.add(clip(row.buyerAccount, 128))
+            args.add(clip(row.status, 64))
+            args.add(clip(row.platformSite, 64))
             args.add(row.paymentTime)
-            args.add(row.osn)
+            args.add(clip(row.osn, 64))
             args.add(row.shipTime)
-            args.add(row.productCode)
+            args.add(clip(row.productCode, 128))
             args.add(row.quantity)
             args.add(row.unitPrice)
-            args.add(row.storeName)
+            args.add(clip(row.storeName, 128))
             args.add(row.productAmount)
-            args.add(row.subOrderNo)
-            args.add(row.nationalCode)
-            args.add(row.onlineSubOrderNo)
-            args.add(row.supplier)
-            args.add(row.originalOnlineOrderNo)
-            args.add(row.brand)
-            args.add(row.productName)
-            args.add(row.colorSpec)
+            args.add(clip(row.subOrderNo, 128))
+            args.add(clip(row.nationalCode, 128))
+            args.add(clip(row.onlineSubOrderNo, 128))
+            args.add(clip(row.supplier, 128))
+            args.add(clip(row.originalOnlineOrderNo, 128))
+            args.add(clip(row.brand, 128))
+            args.add(clip(row.productName, 512))
+            args.add(clip(row.colorSpec, 255))
             args.add(row.originalPrice)
             args.add(now)
             args.add(now)
         }
         jdbcTemplate.update(sql, *args.toTypedArray())
+    }
+
+    /** 按目标列宽截断字符串，超长部分丢弃 */
+    private fun clip(value: String?, max: Int): String? =
+        if (value == null || value.length <= max) value else value.substring(0, max)
+
+    /** 取异常链里最贴近数据库的原始信息，避免日志里只剩外层包装 */
+    private fun rootMessage(e: Throwable): String {
+        var cur: Throwable = e
+        while (cur.cause != null && cur.cause !== cur) cur = cur.cause!!
+        return cur.message ?: e.message ?: e::class.simpleName.orEmpty()
     }
 
     fun buildTemplate(): JstOrderTemplateFile {
