@@ -47,6 +47,9 @@ data class ProductListVO(
     /** 保留标签（一个款可多个，不同用户各一个） */
     val reserved: List<ProductLockTagVO> = emptyList(),
 
+    /** 清仓计划名称（已推进计划中审批允许清仓的款才有） */
+    val clearancePlanName: String? = null,
+
     /** 款内各货号的含税成本 / 唯品会底价（货号维度，前端聚合展示；无权限时清空） */
     var msnPrices: List<ProductMsnPriceVO> = emptyList(),
 
@@ -82,7 +85,9 @@ data class ProductSkuPriceVO(
     /** 箱及仓位-主仓净库存 */
     val boxMainStock: Int = 0,
     /** 箱及仓位-进货仓净库存 */
-    val boxPurchaseStock: Int = 0
+    val boxPurchaseStock: Int = 0,
+    /** 箱及仓位-天猫仓净库存 */
+    val boxTmallStock: Int = 0
 ) : Serializable
 
 /**

@@ -49,6 +49,7 @@ class CloudStockImportService(
     fun importExcel(
         file: MultipartFile,
         importedBy: String,
+        replaceAll: Boolean = true,
         onProgress: ((percent: Int, message: String) -> Unit)? = null
     ): CloudStockImportResult {
         val batchNo = newBatchNo()
@@ -121,10 +122,14 @@ class CloudStockImportService(
                 return CloudStockImportResult.failure(batchNo, listOf("Excel 中没有数据行"))
             }
 
-            // ===== 第二遍：再次流式读取，逐批覆盖写入 =====
-            report(58, "校验通过，正在清空旧库存…")
-            stockMapper.delete(QueryWrapper<CloudWarehouseStockEntity>())
-            report(62, "正在写入 $totalRows 行…")
+            // ===== 第二遍：再次流式读取，逐批写入（清空导入覆盖 / 更新导入 upsert） =====
+            if (replaceAll) {
+                report(58, "校验通过，正在清空旧库存…")
+                stockMapper.delete(QueryWrapper<CloudWarehouseStockEntity>())
+                report(62, "正在写入 $totalRows 行…")
+            } else {
+                report(58, "校验通过，正在更新库存…")
+            }
 
             val importedAt = LocalDateTime.now()
             val pending = ArrayList<CloudWarehouseStockEntity>(batchSize)
@@ -135,10 +140,15 @@ class CloudStockImportService(
 
             fun flush() {
                 if (pending.isEmpty()) return
-                stockMapper.batchInsert(pending)
+                if (replaceAll) {
+                    stockMapper.batchInsert(pending)
+                } else {
+                    stockMapper.batchUpsert(pending)
+                }
                 written += pending.size
                 pending.clear()
-                report(62 + written * 36 / totalRows, "正在写入（$written/$totalRows）")
+                val action = if (replaceAll) "正在写入" else "正在更新"
+                report(62 + written * 36 / totalRows, "$action（$written/$totalRows）")
             }
 
             scanFiles(excelFiles, { writeErrors.add(it) }) { sheetName, header, rowNum, values ->
@@ -167,8 +177,9 @@ class CloudStockImportService(
             report(100, "导入完成")
 
             log.info(
-                "云仓库存导入完成：批次={} 写入={} 跳过空行={} 重复行={}",
-                batchNo, written, blankSkipped, duplicateSkipped
+                "云仓库存导入完成：批次={} 模式={} 写入={} 跳过空行={} 重复行={}",
+                batchNo, if (replaceAll) "清空导入" else "更新导入",
+                written, blankSkipped, duplicateSkipped
             )
             return CloudStockImportResult(
                 success = true,
@@ -176,7 +187,11 @@ class CloudStockImportService(
                 totalRows = written + skippedInWrite,
                 imported = written,
                 skipped = blankSkipped + duplicateSkipped,
-                message = "导入完成：覆盖写入 $written 行，跳过空行 $blankSkipped 行、重复行 $duplicateSkipped 行"
+                message = if (replaceAll) {
+                    "导入完成：覆盖写入 $written 行，跳过空行 $blankSkipped 行、重复行 $duplicateSkipped 行"
+                } else {
+                    "更新导入完成：写入/更新 $written 行，跳过空行 $blankSkipped 行、重复行 $duplicateSkipped 行（未在文件中的旧库存保留）"
+                }
             )
         } finally {
             deleteRecursively(tempDir)

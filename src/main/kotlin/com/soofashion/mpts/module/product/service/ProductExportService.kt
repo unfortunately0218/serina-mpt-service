@@ -6,6 +6,7 @@ import com.soofashion.mpts.module.product.entity.ProductEntity
 import com.soofashion.mpts.module.product.entity.ProductImageEntity
 import com.soofashion.mpts.module.product.entity.ProductImageEntity.ImageType
 import com.soofashion.mpts.module.product.vo.ProductListVO
+import com.soofashion.mpts.module.product.vo.ProductSkuPriceVO
 import com.soofashion.mpts.module.storage.service.FileStorageService
 import org.apache.poi.ss.usermodel.BorderStyle
 import org.apache.poi.ss.usermodel.CellStyle
@@ -248,8 +249,9 @@ class ProductExportService(
     }
 
     /**
-     * 导出货盘表：一行一款，带列表主图；列表里合并展示的单元格全部拆成独立列
+     * 导出货盘表：一行一个货号（颜色），带列表主图；列表里合并展示的单元格全部拆成独立列
      * （价格拆最低/最高、库存拆合计/云仓/主仓/进货仓、保留拆多列、标签拆多列、时间拆创建/更新）。
+     * 价格与库存按该货号聚合，款级字段逐行重复。
      */
     fun exportOfferingSheet(
         rows: List<ProductListVO>,
@@ -296,13 +298,16 @@ class ProductExportService(
             headerRow.heightInPoints = 22f
 
             val drawing = sheet.createDrawingPatriarch()
-            rows.forEachIndexed { index, row ->
+            // 一行一个货号（颜色）：一个款有多个货号，价格/库存按该货号聚合，款级信息逐行重复
+            val units = rows.flatMap { offeringUnits(it) }
+            units.forEachIndexed { index, unit ->
                 if (index % 50 == 0) {
                     onProgress?.invoke(
-                        10 + index * 80 / rows.size.coerceAtLeast(1),
-                        "正在生成货盘表（${index}/${rows.size}）"
+                        10 + index * 80 / units.size.coerceAtLeast(1),
+                        "正在生成货盘表（${index}/${units.size}）"
                     )
                 }
+                val row = unit.row
                 val product = row.product
                 val sheetRow = sheet.createRow(index + 1)
                 // 勾选主图时行高按 3:4 加高，保证图片按 950×1200 比例完整显示
@@ -316,7 +321,7 @@ class ProductExportService(
                     null
                 }
 
-                val skus = row.skuPrices
+                val skus = unit.skus
                 val tags = product.tags
                 val reserved = row.reserved
 
@@ -338,7 +343,8 @@ class ProductExportService(
                         "name" -> sheetRow.createCell(col).setCellValue(product.name)
                         "spuId" -> sheetRow.createCell(col).setCellValue(product.spuId ?: "")
                         "osn" -> sheetRow.createCell(col).setCellValue(product.osn)
-                        "msn" -> sheetRow.createCell(col).setCellValue(product.msn ?: "")
+                        "msn" -> sheetRow.createCell(col).setCellValue(unit.msn)
+                        "color" -> sheetRow.createCell(col).setCellValue(unit.color)
                         "seasons" -> sheetRow.createCell(col).setCellValue(row.product.seasons)
                         "category" -> sheetRow.createCell(col).setCellValue(product.category)
                         "brandSn" -> sheetRow.createCell(col).setCellValue(product.brandSn)
@@ -370,7 +376,10 @@ class ProductExportService(
                         "floorMin" -> priceCell(col, true, skus.map { it.floorPrice })
                         "floorMax" -> priceCell(col, false, skus.map { it.floorPrice })
                         "stockTotal" ->
-                            sheetRow.createCell(col).setCellValue(row.availableStock.toDouble())
+                            sheetRow.createCell(col).setCellValue(
+                                (if (skus.isEmpty()) row.availableStock
+                                else skus.sumOf { it.stock }).toDouble()
+                            )
                         "cloudStock" ->
                             sheetRow.createCell(col)
                                 .setCellValue(skus.sumOf { it.cloudStock }.toDouble())
@@ -444,6 +453,33 @@ class ProductExportService(
             return out.toByteArray()
         } finally {
             workbook.close()
+        }
+    }
+
+    /** 货盘表一行：款内某个货号（颜色）及其 SKU */
+    private data class OfferingUnit(
+        val row: ProductListVO,
+        val msn: String,
+        val color: String,
+        val skus: List<ProductSkuPriceVO>
+    )
+
+    /**
+     * 把一个款拆成「货号 + 颜色」行：一个货号对应一个颜色。
+     * 没有 SKU 的款回退为单行，货号取商品上的默认货号。
+     */
+    private fun offeringUnits(row: ProductListVO): List<OfferingUnit> {
+        val skus = row.skuPrices
+        if (skus.isEmpty()) {
+            return listOf(OfferingUnit(row, row.product.msn ?: "", "", emptyList()))
+        }
+        val grouped = LinkedHashMap<Pair<String, String>, MutableList<ProductSkuPriceVO>>()
+        skus.forEach { sku ->
+            val key = sku.msn?.trim().orEmpty() to sku.color.trim()
+            grouped.getOrPut(key) { mutableListOf() }.add(sku)
+        }
+        return grouped.map { (key, list) ->
+            OfferingUnit(row, key.first, key.second, list)
         }
     }
 

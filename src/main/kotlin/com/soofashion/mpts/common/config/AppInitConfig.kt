@@ -1089,6 +1089,134 @@ class AppInitConfig {
     }
 
     /**
+     * 清仓计划表：计划、计划款式（款级审批）、计划审批人
+     */
+    @Bean
+    fun initProductClearanceTables(jdbcTemplate: JdbcTemplate) = ApplicationRunner {
+        safeInit("清仓计划表") {
+            jdbcTemplate.execute(
+                """
+                CREATE TABLE IF NOT EXISTS product_clearance_plan(
+                    id bigint auto_increment primary key comment '计划ID',
+                    name varchar(64) not null comment '计划名称',
+                    status tinyint not null default 0 comment '0-草稿 1-审批中 2-待推进 3-已推进',
+                    remark varchar(500) not null default '' comment '备注',
+                    creator_id bigint default null comment '创建人ID',
+                    creator varchar(64) not null default '' comment '创建人账号',
+                    create_time datetime not null default current_timestamp comment '创建时间',
+                    update_time datetime not null default current_timestamp on update current_timestamp comment '更新时间',
+                    submit_time datetime default null comment '提交审批时间',
+                    start_time datetime default null comment '推进时间',
+                    key idx_pcp_status(status),
+                    key idx_pcp_creator(creator)
+                ) engine=innodb default charset=utf8mb4 collate=utf8mb4_general_ci comment '清仓计划'
+                """.trimIndent()
+            )
+            jdbcTemplate.execute(
+                """
+                CREATE TABLE IF NOT EXISTS product_clearance_plan_style(
+                    id bigint auto_increment primary key comment '款式ID',
+                    plan_id bigint not null comment '计划ID',
+                    osn varchar(64) not null comment '款号',
+                    style_name varchar(255) not null default '' comment '款名快照',
+                    msn varchar(64) default null comment '主货号快照',
+                    category varchar(128) not null default '' comment '三级品类快照',
+                    market_price decimal(10,2) not null default 0 comment '市场价快照',
+                    sale_price decimal(10,2) not null default 0 comment '销售价快照',
+                    status tinyint not null default 0 comment '0-待审批 1-允许清仓 2-不允许清仓',
+                    approver varchar(64) default null comment '审批人账号',
+                    approve_remark varchar(500) not null default '' comment '审批备注',
+                    approve_time datetime default null comment '审批时间',
+                    create_time datetime not null default current_timestamp comment '加入时间',
+                    unique key uk_pcps_plan_osn(plan_id, osn),
+                    key idx_pcps_osn(osn),
+                    key idx_pcps_status(status)
+                ) engine=innodb default charset=utf8mb4 collate=utf8mb4_general_ci comment '清仓计划款式'
+                """.trimIndent()
+            )
+            jdbcTemplate.execute(
+                """
+                CREATE TABLE IF NOT EXISTS product_clearance_plan_approver(
+                    id bigint auto_increment primary key comment '审批人ID',
+                    plan_id bigint not null comment '计划ID',
+                    username varchar(64) not null comment '审批人账号',
+                    nickname varchar(64) not null default '' comment '审批人昵称快照',
+                    create_time datetime not null default current_timestamp comment '创建时间',
+                    unique key uk_pcpa_plan_user(plan_id, username),
+                    key idx_pcpa_user(username)
+                ) engine=innodb default charset=utf8mb4 collate=utf8mb4_general_ci comment '清仓计划审批人'
+                """.trimIndent()
+            )
+            jdbcTemplate.execute(
+                """
+                CREATE TABLE IF NOT EXISTS product_clearance_plan_style_approval(
+                    id bigint auto_increment primary key comment '审批记录ID',
+                    plan_id bigint not null comment '计划ID',
+                    style_id bigint not null comment '清仓款式ID',
+                    osn varchar(64) not null comment '款号',
+                    username varchar(64) not null comment '审批人账号',
+                    nickname varchar(64) not null default '' comment '审批人昵称快照',
+                    approved tinyint not null default 1 comment '1-允许清仓 0-不允许清仓',
+                    remark varchar(500) not null default '' comment '审批备注',
+                    approve_time datetime not null default current_timestamp comment '审批时间',
+                    unique key uk_pcpsa_style_user(style_id, username),
+                    key idx_pcpsa_plan_user(plan_id, username),
+                    key idx_pcpsa_style(style_id)
+                ) engine=innodb default charset=utf8mb4 collate=utf8mb4_general_ci comment '清仓计划款级审批记录'
+                """.trimIndent()
+            )
+            // 与 product.osn 保持同一排序规则，避免关联查询出现混排错误
+            listOf(
+                "product_clearance_plan",
+                "product_clearance_plan_style",
+                "product_clearance_plan_approver",
+                "product_clearance_plan_style_approval"
+            ).forEach { table ->
+                val collation = jdbcTemplate.queryForObject(
+                    "SELECT TABLE_COLLATION FROM information_schema.tables" +
+                        " WHERE table_schema = DATABASE() AND table_name = ?",
+                    String::class.java,
+                    table
+                )
+                if (collation != null && collation != "utf8mb4_general_ci") {
+                    jdbcTemplate.execute(
+                        "ALTER TABLE `$table` CONVERT TO CHARACTER SET utf8mb4" +
+                            " COLLATE utf8mb4_general_ci"
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 站内通知表：审批待办提醒按接收人一行存储，已读后不再计入未读角标
+     */
+    @Bean
+    fun initNotificationTable(jdbcTemplate: JdbcTemplate) = ApplicationRunner {
+        safeInit("站内通知表") {
+            jdbcTemplate.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sys_notification(
+                    id bigint auto_increment primary key comment '通知ID',
+                    username varchar(64) not null comment '接收人账号',
+                    type varchar(32) not null default 'clearance' comment '通知类型',
+                    title varchar(128) not null default '' comment '标题',
+                    content varchar(500) not null default '' comment '内容',
+                    link varchar(255) not null default '' comment '点击跳转路由',
+                    biz_type varchar(32) not null default '' comment '业务类型',
+                    biz_id bigint default null comment '业务ID',
+                    read_flag tinyint not null default 0 comment '0-未读 1-已读',
+                    read_time datetime default null comment '已读时间',
+                    create_time datetime not null default current_timestamp comment '创建时间',
+                    key idx_sn_user_read(username, read_flag),
+                    key idx_sn_biz(biz_type, biz_id)
+                ) engine=innodb default charset=utf8mb4 collate=utf8mb4_general_ci comment '站内通知'
+                """.trimIndent()
+            )
+        }
+    }
+
+    /**
      * 补齐菜单权限（按 code 幂等插入，并授予管理员角色）
      */
     @Bean
@@ -1319,6 +1447,21 @@ class AppInitConfig {
                         MenuPermissionSeed("查看成本", "product:list:cost-view", type = 2),
                         MenuPermissionSeed("查看底价", "product:list:floor-view", type = 2),
                         MenuPermissionSeed("导入成本底价", "product:list:price-import", type = 2)
+                    )
+                ),
+                MenuPermissionSeed(
+                    name = "清仓计划",
+                    code = "product:clearance",
+                    path = "/product/clearance",
+                    syncMeta = true,
+                    children = listOf(
+                        MenuPermissionSeed("查询清仓计划", "product:clearance:view", type = 2, syncMeta = true),
+                        MenuPermissionSeed("创建清仓计划", "product:clearance:create", type = 2, syncMeta = true),
+                        MenuPermissionSeed("编辑清仓计划", "product:clearance:edit", type = 2, syncMeta = true),
+                        MenuPermissionSeed("审批清仓款", "product:clearance:approve", type = 2, syncMeta = true),
+                        MenuPermissionSeed("撤回清仓提交", "product:clearance:withdraw", type = 2, syncMeta = true),
+                        MenuPermissionSeed("推进清仓计划", "product:clearance:start", type = 2, syncMeta = true),
+                        MenuPermissionSeed("删除清仓计划", "product:clearance:delete", type = 2, syncMeta = true)
                     )
                 ),
                 MenuPermissionSeed(

@@ -157,6 +157,7 @@ class ProductController(
         @RequestParam(required = false) reservedPlatform: List<String>? = null,
         @RequestParam(required = false) seasons: List<String>? = null,
         @RequestParam(required = false) offlineStyle: Boolean? = null,
+        @RequestParam(required = false) clearance: Boolean? = null,
         @RequestParam(required = false) sortField: String? = null,
         @RequestParam(required = false) sortOrder: String? = null
     ): ResponseResult<Page<ProductListVO>> {
@@ -165,7 +166,8 @@ class ProductController(
                 pageNum, pageSize, name, osn, msn, category, brandSn, supplier, supplierCode,
                 status, aikucunUploaded, tags,
                 salesTier = salesTier, exclusivePlatform = exclusivePlatform, reservedPlatform = reservedPlatform,
-                seasons = seasons, offlineStyle = offlineStyle, sortField = sortField, sortOrder = sortOrder
+                seasons = seasons, offlineStyle = offlineStyle, clearance = clearance,
+                sortField = sortField, sortOrder = sortOrder
             )
             // 含税成本 / 唯品会底价属敏感字段：按「查看成本」「查看底价」权限分别下发
             val showCost = can("product:list:cost-view")

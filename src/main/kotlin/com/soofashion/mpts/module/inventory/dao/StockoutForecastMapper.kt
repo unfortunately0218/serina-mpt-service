@@ -160,7 +160,8 @@ interface StockoutForecastMapper {
 
     /**
      * 箱及仓位净库存：数量 - 批次预占数，负数按 0 处理。
-     * filter=MAIN 只取主仓，PURCHASE 只取进货仓，ALL 取主仓+进货仓（排除次品仓/销退仓）。
+     * filter=MAIN 只取主仓（不含天猫仓），PURCHASE 只取进货仓，
+     * ALL 取主仓+进货仓（含天猫仓，排除次品仓/销退仓）。
      */
     @Select(
         """
@@ -170,8 +171,9 @@ interface StockoutForecastMapper {
         FROM warehouse_box_stock
         WHERE product_code IS NOT NULL AND product_code &lt;&gt; ''
         <choose>
-          <when test="filter == 'MAIN'">AND warehouse_name LIKE '%主仓%'</when>
+          <when test="filter == 'MAIN'">AND warehouse_name LIKE '%主仓%' AND warehouse_name NOT LIKE '%天猫仓%'</when>
           <when test="filter == 'PURCHASE'">AND warehouse_name LIKE '%进货仓%'</when>
+          <when test="filter == 'TMALL'">AND warehouse_name LIKE '%天猫仓%'</when>
           <otherwise>AND (warehouse_name LIKE '%主仓%' OR warehouse_name LIKE '%进货仓%')</otherwise>
         </choose>
         GROUP BY product_code
@@ -181,16 +183,19 @@ interface StockoutForecastMapper {
     fun selectBoxStockByBarcode(@Param("filter") filter: String): List<BarcodeStockRow>
 
     /**
-     * 主仓 + 进货仓净库存一次聚合：主仓与进货仓分开返回，避免两次全表扫描 + 两次结果映射。
-     * 数量 - 批次预占数，负数按 0 处理；次品仓、销退仓不计入。
+     * 主仓 + 进货仓 + 天猫仓净库存一次聚合：三个桶分开返回，避免多次全表扫描。
+     * 主仓排除天猫仓（天猫仓主仓同时命中「主仓」）；数量 - 批次预占数，负数按 0 处理；
+     * 次品仓、销退仓不计入。
      */
     @Select(
         """
         SELECT product_code AS barcode,
-               COALESCE(SUM(CASE WHEN warehouse_name LIKE '%主仓%'
+               COALESCE(SUM(CASE WHEN warehouse_name LIKE '%主仓%' AND warehouse_name NOT LIKE '%天猫仓%'
                    THEN GREATEST(quantity - reserved_qty, 0) ELSE 0 END), 0) AS mainStock,
-               COALESCE(SUM(CASE WHEN warehouse_name LIKE '%进货仓%'
-                   THEN GREATEST(quantity - reserved_qty, 0) ELSE 0 END), 0) AS purchaseStock
+               COALESCE(SUM(CASE WHEN warehouse_name LIKE '%进货仓%' AND warehouse_name NOT LIKE '%天猫仓%'
+                   THEN GREATEST(quantity - reserved_qty, 0) ELSE 0 END), 0) AS purchaseStock,
+               COALESCE(SUM(CASE WHEN warehouse_name LIKE '%天猫仓%'
+                   THEN GREATEST(quantity - reserved_qty, 0) ELSE 0 END), 0) AS tmallStock
         FROM warehouse_box_stock
         WHERE product_code IS NOT NULL AND product_code <> ''
           AND (warehouse_name LIKE '%主仓%' OR warehouse_name LIKE '%进货仓%')

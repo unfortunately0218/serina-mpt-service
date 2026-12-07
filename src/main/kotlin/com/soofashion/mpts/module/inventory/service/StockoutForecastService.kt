@@ -47,7 +47,7 @@ import java.util.concurrent.ConcurrentHashMap
  * 条码以「最长货号前缀」归属到货号：条码 = 货号 + 颜色/尺码后缀。
  * 销量取聚水潭有效订单（已发货/发货中/已付款待审核），不再使用罗盘销量。
  * 分仓按唯品会货号前缀配置归类，仅考核主仓/主仓（线下款）款式；
- * 库存仍按「主仓 + 进货仓 + 云仓全国」物理仓口径，次品仓、销退仓不计入。
+ * 库存仍按「主仓 + 进货仓 + 天猫仓 + 云仓全国」物理仓口径，次品仓、销退仓不计入。
  *
  * 性能：预估结果是「全量重算 + 内存筛选」，因此按「销量窗口 + 分仓」缓存结果，
  * 搜索/筛选/排序/翻页只作用于缓存行，不再触发全量重算；
@@ -107,9 +107,10 @@ class StockoutForecastService(
     private data class StockCell(
         var mainStock: Int = 0,
         var purchaseStock: Int = 0,
+        var tmallStock: Int = 0,
         var cloudStock: Int = 0
     ) {
-        val boxStock: Int get() = mainStock + purchaseStock
+        val boxStock: Int get() = mainStock + purchaseStock + tmallStock
         val total: Int get() = boxStock + cloudStock
     }
 
@@ -413,7 +414,7 @@ class StockoutForecastService(
 
             val headers = listOf(
                 "货号", "款号", "商品名称", "三级品类", "分仓",
-                "总库存", "主仓", "进货仓", "云仓", "条码数", "断货条码数",
+                "总库存", "主仓", "进货仓", "天猫仓", "云仓", "条码数", "断货条码数",
                 "窗口销量", "日均销量", "可售天数", "货期(天)", "状态", "销量明细"
             )
             val lastCol = headers.size - 1
@@ -485,6 +486,7 @@ class StockoutForecastService(
                 number(row.totalStock)
                 number(row.mainStock)
                 number(row.purchaseStock)
+                number(row.tmallStock)
                 number(row.cloudStock)
                 number(row.barcodeCount)
                 number(row.outOfStockBarcodeCount)
@@ -502,7 +504,7 @@ class StockoutForecastService(
                 )
             }
 
-            val widths = intArrayOf(16, 14, 46, 18, 16, 10, 10, 10, 10, 9, 11, 10, 10, 10, 10, 11, 46)
+            val widths = intArrayOf(16, 14, 46, 18, 16, 10, 10, 10, 10, 10, 9, 11, 10, 10, 10, 10, 11, 46)
             widths.forEachIndexed { index, width -> sheet.setColumnWidth(index, width * 256) }
             if (rows.isNotEmpty()) {
                 sheet.setAutoFilter(CellRangeAddress(2, rows.size + 2, 0, lastCol))
@@ -686,6 +688,7 @@ class StockoutForecastService(
                     barcode = barcode,
                     mainStock = cell.mainStock,
                     purchaseStock = cell.purchaseStock,
+                    tmallStock = cell.tmallStock,
                     boxStock = cell.boxStock,
                     cloudStock = cell.cloudStock,
                     totalStock = cell.total,
@@ -710,6 +713,7 @@ class StockoutForecastService(
         val cells = built.cellsByMsn.values.flatMap { it.values }
         val mainStock = cells.sumOf { it.mainStock }.toLong()
         val purchaseStock = cells.sumOf { it.purchaseStock }.toLong()
+        val tmallStock = cells.sumOf { it.tmallStock }.toLong()
         val cloudStock = cells.sumOf { it.cloudStock }.toLong()
         val vipStock = LinkedHashMap<String, Long>()
         built.cellsByMsn.forEach { (msn, msnCells) ->
@@ -725,9 +729,10 @@ class StockoutForecastService(
             .sortedWith(compareBy({ it.sellableDays }, { it.totalStock }))
             .take(8)
         return StockoutDashboard(
-            totalStock = mainStock + purchaseStock + cloudStock,
+            totalStock = mainStock + purchaseStock + tmallStock + cloudStock,
             mainStock = mainStock,
             purchaseStock = purchaseStock,
+            tmallStock = tmallStock,
             cloudStock = cloudStock,
             totalMsnCount = rows.size,
             outOfStockCount = rows.count { it.status == OUT_OF_STOCK },
@@ -741,6 +746,7 @@ class StockoutForecastService(
             composition = listOf(
                 BranchStockRow("主仓", mainStock),
                 BranchStockRow("进货仓", purchaseStock),
+                BranchStockRow("天猫仓", tmallStock),
                 BranchStockRow("云仓", cloudStock)
             ),
             vipBranches = vipBranches,
@@ -858,12 +864,13 @@ class StockoutForecastService(
             agg.byPlatform[shopKey] = (agg.byPlatform[shopKey] ?: 0L) + row.salesQty
         }
 
-        // 库存始终按物理仓口径汇总：主仓 + 进货仓 + 云仓全国
+        // 库存始终按物理仓口径汇总：主仓 + 进货仓 + 天猫仓 + 云仓全国
         val stockByBarcode = HashMap<String, StockCell>(bundle.boxRows.size + bundle.cloudRows.size)
         bundle.boxRows.forEach { row ->
             val cell = stockByBarcode.getOrPut(row.barcode) { StockCell() }
             cell.mainStock += row.mainStock
             cell.purchaseStock += row.purchaseStock
+            cell.tmallStock += row.tmallStock
         }
         bundle.cloudRows.forEach { row ->
             stockByBarcode.getOrPut(row.barcode) { StockCell() }.cloudStock += row.stock
@@ -894,7 +901,8 @@ class StockoutForecastService(
             val cells = cellsByMsn[msn] ?: emptyMap()
             val mainStock = cells.values.sumOf { it.mainStock }
             val purchaseStock = cells.values.sumOf { it.purchaseStock }
-            val boxStock = mainStock + purchaseStock
+            val tmallStock = cells.values.sumOf { it.tmallStock }
+            val boxStock = mainStock + purchaseStock + tmallStock
             val cloudStock = cells.values.sumOf { it.cloudStock }
             val totalStock = boxStock + cloudStock
             val dailySales = agg.salesQty.toBigDecimal()
@@ -923,6 +931,7 @@ class StockoutForecastService(
                 leadTimeDays = leadTimeDays,
                 mainStock = mainStock,
                 purchaseStock = purchaseStock,
+                tmallStock = tmallStock,
                 boxStock = boxStock,
                 cloudStock = cloudStock,
                 totalStock = totalStock,

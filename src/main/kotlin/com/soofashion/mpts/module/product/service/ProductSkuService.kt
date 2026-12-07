@@ -188,7 +188,8 @@ class ProductSkuService(
                     stock = stock.total,
                     cloudStock = stock.cloud,
                     boxMainStock = stock.main,
-                    boxPurchaseStock = stock.purchase
+                    boxPurchaseStock = stock.purchase,
+                    boxTmallStock = stock.tmall
                 )
             }
         }
@@ -205,8 +206,8 @@ class ProductSkuService(
         return skus
     }
 
-    /** 按条码汇总商品可用库存：箱及仓位（主仓 + 进货仓）+ 云仓 */
-    private fun stockBreakdownByBarcode(barcodes: Collection<String>): Map<String, StockBreakdown> {
+    /** 按条码汇总商品可用库存：箱及仓位（主仓 + 进货仓 + 天猫仓）+ 云仓 */
+    internal fun stockBreakdownByBarcode(barcodes: Collection<String>): Map<String, StockBreakdown> {
         val codes = barcodes.filter { it.isNotBlank() }.distinct()
         if (codes.isEmpty()) return emptyMap()
         val boxStock = productSkuMapper.selectBoxStockBreakdownByBarcodes(codes)
@@ -218,8 +219,37 @@ class ProductSkuService(
             StockBreakdown(
                 main = box?.mainStock ?: 0,
                 purchase = box?.purchaseStock ?: 0,
+                tmall = box?.tmallStock ?: 0,
                 cloud = cloudStock[barcode] ?: 0
             )
+        }
+    }
+
+    /**
+     * 款内各颜色的可售库存（按 SKU 条码汇总），只返回库存 > 0 的颜色。
+     * 供清仓计划展示「有库存的颜色」与款库存合计。
+     */
+    fun colorStocksByOsns(osns: Collection<String>): Map<String, List<ColorStock>> {
+        val codes = osns.filter { it.isNotBlank() }.distinct()
+        if (codes.isEmpty()) return emptyMap()
+        val skus = codes.chunked(500).flatMap { batch ->
+            productSkuMapper.selectList(
+                QueryWrapper<ProductSkuEntity>()
+                    .select("osn", "color", "barcode")
+                    .`in`("osn", batch)
+            )
+        }
+        val stockMap = stockBreakdownByBarcode(skus.map { it.barcode })
+        return skus.groupBy { it.osn }.mapValues { (_, list) ->
+            list.groupBy { it.color?.trim().orEmpty() }
+                .map { (color, items) ->
+                    ColorStock(
+                        color = color.ifEmpty { "默认" },
+                        stock = items.sumOf { stockMap[it.barcode]?.total ?: 0 }
+                    )
+                }
+                .filter { it.stock > 0 }
+                .sortedBy { it.color }
         }
     }
 
@@ -372,15 +402,24 @@ class ProductSkuService(
     }
 }
 
-/** 单条码库存拆分：箱主仓 / 箱进货仓 / 云仓 */
+/** 单条码库存拆分：箱主仓 / 箱进货仓 / 箱天猫仓 / 云仓 */
 data class StockBreakdown(
     val main: Int = 0,
     val purchase: Int = 0,
+    val tmall: Int = 0,
     val cloud: Int = 0
 ) {
     val total: Int
-        get() = main + purchase + cloud
+        get() = main + purchase + tmall + cloud
 }
+
+/**
+ * 款内颜色库存
+ */
+data class ColorStock(
+    val color: String = "",
+    val stock: Int = 0
+)
 
 /**
  * 款级 SKU 状态快照

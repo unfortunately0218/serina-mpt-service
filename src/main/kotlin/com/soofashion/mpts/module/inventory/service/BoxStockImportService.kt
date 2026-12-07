@@ -16,11 +16,16 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ThreadLocalRandom
+import java.util.zip.ZipInputStream
 
 /**
  * 箱及仓位库存导入服务（仓库导出的「箱及仓位库存」Excel）
  *
- * 快照语义：整表覆盖。校验全部通过后先清空 warehouse_box_stock 再批量写入，
+ * 支持两种输入：
+ * - .zip：压缩包内可含一个或多个 Excel，逐个解析后合并；
+ * - .xlsx/.xls：直接解析。
+ * 单个 Excel 的多个 sheet 会依次合并；重复「系统箱号+商品编码」的行跳过。
+ * 快照语义：校验全部通过后先清空 warehouse_box_stock 再批量写入，
  * 保证表内始终是最近一次导出的完整库存。业务唯一键 (系统箱号, 商品编码)。
  *
  * 内存：文件落临时文件，POI 事件流两遍解析（校验 → 写入），内存里只保留一个批次。
@@ -52,10 +57,11 @@ class BoxStockImportService(
     fun importExcel(
         file: MultipartFile,
         importedBy: String,
+        replaceAll: Boolean = true,
         onProgress: ((percent: Int, message: String) -> Unit)? = null
     ): BoxStockImportResult {
         val batchNo = newBatchNo()
-        onProgress?.invoke(3, "正在读取 Excel…")
+        onProgress?.invoke(5, "正在解压文件…")
 
         val tempDir = try {
             Files.createTempDirectory("mpts-box-stock-")
@@ -64,11 +70,13 @@ class BoxStockImportService(
         }
 
         try {
-            val tempFile = tempDir.resolve("box-stock.xlsx")
-            try {
-                file.inputStream.use { input -> Files.newOutputStream(tempFile).use { input.copyTo(it) } }
+            val excelFiles = try {
+                extractExcelFiles(file, tempDir)
             } catch (e: Exception) {
-                return BoxStockImportResult.failure(batchNo, listOf("无法读取上传文件：${e.message}"))
+                return BoxStockImportResult.failure(batchNo, listOf("无法解析文件（zip/Excel）：${e.message}"))
+            }
+            if (excelFiles.isEmpty()) {
+                return BoxStockImportResult.failure(batchNo, listOf("压缩包内未找到 Excel 文件（.xlsx/.xls）"))
             }
 
             var lastPercent = -1
@@ -87,43 +95,23 @@ class BoxStockImportService(
                 if (errors.size < maxErrors) errors += message
             }
 
-            var header: Map<String, Int> = emptyMap()
-            var headerError: String? = null
-
             // ===== 第一遍：流式校验 =====
             report(10, "正在校验数据…")
             val seenKeys = HashSet<String>()
             var skipped = 0
+            var duplicateSkipped = 0
             var totalRows = 0
 
-            try {
-                ExcelStreamReader.scan(tempFile, allSheets = false, handler = object : ExcelSheetHandler {
-                    override fun onHeader(sheetName: String, headerMap: Map<String, Int>) {
-                        header = headerMap
-                        val missing = requiredHeaders.filter { it !in headerMap }
-                        headerError = if (headerMap.isEmpty()) {
-                            "Excel 缺少表头行"
-                        } else if (missing.isNotEmpty()) {
-                            "缺少必需列：${missing.joinToString("、")}"
-                        } else null
-                    }
-
-                    override fun onRow(sheetName: String, rowNum: Int, values: Array<String?>) {
-                        if (headerError != null) return
-                        if (isBlankRow(header, values)) {
-                            skipped++
-                            return
-                        }
-                        val row = parseRow(rowNum, header, values, seenKeys, { addError(it) }) ?: return
-                        totalRows++
-                    }
-                })
-            } catch (e: Exception) {
-                log.warn("箱及仓位库存 Excel 解析失败", e)
-                return BoxStockImportResult.failure(batchNo, listOf("无法解析 Excel 文件：${e.message}"))
+            scanFiles(excelFiles, { addError(it) }) { sheetName, header, rowNum, values ->
+                if (isBlankRow(header, values)) {
+                    skipped++
+                    return@scanFiles
+                }
+                val row = parseRow(sheetName, rowNum, header, values, seenKeys, { addError(it) })
+                    ?: return@scanFiles
+                if (row.duplicated) duplicateSkipped++ else totalRows++
             }
 
-            headerError?.let { return BoxStockImportResult.failure(batchNo, listOf(it)) }
             if (errorCount > 0) {
                 val message = if (errorCount > errors.size) {
                     "校验未通过，共 $errorCount 处错误（仅展示前 ${errors.size} 条），未写入"
@@ -138,86 +126,99 @@ class BoxStockImportService(
                 )
             }
             if (totalRows == 0) {
-                return BoxStockImportResult.failure(batchNo, listOf("Excel 中没有数据行"))
+                return BoxStockImportResult.failure(batchNo, listOf("文件中没有数据行"))
             }
 
-            // ===== 第二遍：流式写入（整表覆盖） =====
-            report(58, "校验通过，正在清空旧库存…")
-            boxStockMapper.clearAll()
-            report(62, "正在写入 $totalRows 行…")
+            // ===== 第二遍：流式写入（清空导入整表覆盖 / 更新导入按唯一键 upsert） =====
+            if (replaceAll) {
+                report(58, "校验通过，正在清空旧库存…")
+                boxStockMapper.clearAll()
+                report(62, "正在写入 $totalRows 行…")
+            } else {
+                report(58, "校验通过，正在更新库存…")
+            }
 
             val importedAt = LocalDateTime.now()
             val pending = ArrayList<WarehouseBoxStockEntity>(batchSize)
             val seenKeys2 = HashSet<String>()
             var written = 0
+            var skippedInWrite = 0
 
             fun flush() {
                 if (pending.isEmpty()) return
-                boxStockMapper.batchInsert(pending)
+                if (replaceAll) {
+                    boxStockMapper.batchInsert(pending)
+                } else {
+                    boxStockMapper.batchUpsert(pending)
+                }
                 written += pending.size
                 pending.clear()
-                report(62 + written * 36 / totalRows, "正在写入（$written/$totalRows）")
+                val action = if (replaceAll) "正在写入" else "正在更新"
+                report(62 + written * 36 / totalRows, "$action（$written/$totalRows）")
             }
 
-            ExcelStreamReader.scan(tempFile, allSheets = false, handler = object : ExcelSheetHandler {
-                override fun onHeader(sheetName: String, headerMap: Map<String, Int>) {
-                    header = headerMap
+            scanFiles(excelFiles, {}) { sheetName, header, rowNum, values ->
+                if (isBlankRow(header, values)) return@scanFiles
+                val row = parseRow(sheetName, rowNum, header, values, seenKeys2, {})
+                    ?: return@scanFiles
+                if (row.duplicated) {
+                    skippedInWrite++
+                    return@scanFiles
                 }
-
-                override fun onRow(sheetName: String, rowNum: Int, values: Array<String?>) {
-                    if (isBlankRow(header, values)) return
-                    val row = parseRow(rowNum, header, values, seenKeys2, {}) ?: return
-                    pending += WarehouseBoxStockEntity(
-                        stockType = row.stockType,
-                        boxNo = row.boxNo,
-                        productCode = row.productCode,
-                        nationalCode = row.nationalCode,
-                        styleCode = row.styleCode,
-                        supplierStyleNo = row.supplierStyleNo,
-                        supplierProductCode = row.supplierProductCode,
-                        productName = row.productName,
-                        productTag = row.productTag,
-                        colorSpec = row.colorSpec,
-                        quantity = row.quantity,
-                        totalVolume = row.totalVolume,
-                        reservedQty = row.reservedQty,
-                        standardBoxQty = row.standardBoxQty,
-                        location = row.location,
-                        locationGroup = row.locationGroup,
-                        warehouseName = row.warehouseName,
-                        sourceCreatedAt = row.sourceCreatedAt,
-                        sourceCreator = row.sourceCreator,
-                        sourceModifiedAt = row.sourceModifiedAt,
-                        boundOutboundNo = row.boundOutboundNo,
-                        unitPrice = row.unitPrice,
-                        amount = row.amount,
-                        supplierName = row.supplierName,
-                        systemBoxNo = row.systemBoxNo,
-                        batchNo = batchNo,
-                        importedAt = importedAt,
-                        importedBy = importedBy
-                    )
-                    if (pending.size >= batchSize) flush()
-                }
-            })
+                pending += WarehouseBoxStockEntity(
+                    stockType = row.stockType,
+                    boxNo = row.boxNo,
+                    productCode = row.productCode,
+                    nationalCode = row.nationalCode,
+                    styleCode = row.styleCode,
+                    supplierStyleNo = row.supplierStyleNo,
+                    supplierProductCode = row.supplierProductCode,
+                    productName = row.productName,
+                    productTag = row.productTag,
+                    colorSpec = row.colorSpec,
+                    quantity = row.quantity,
+                    totalVolume = row.totalVolume,
+                    reservedQty = row.reservedQty,
+                    standardBoxQty = row.standardBoxQty,
+                    location = row.location,
+                    locationGroup = row.locationGroup,
+                    warehouseName = row.warehouseName,
+                    sourceCreatedAt = row.sourceCreatedAt,
+                    sourceCreator = row.sourceCreator,
+                    sourceModifiedAt = row.sourceModifiedAt,
+                    boundOutboundNo = row.boundOutboundNo,
+                    unitPrice = row.unitPrice,
+                    amount = row.amount,
+                    supplierName = row.supplierName,
+                    systemBoxNo = row.systemBoxNo,
+                    batchNo = batchNo,
+                    importedAt = importedAt,
+                    importedBy = importedBy
+                )
+                if (pending.size >= batchSize) flush()
+            }
             flush()
             report(100, "导入完成")
 
-            log.info("箱及仓位库存导入完成：批次={} 写入={} 跳过空行={}", batchNo, written, skipped)
+            log.info(
+                "箱及仓位库存导入完成：批次={} 模式={} 写入={} 跳过空行={} 重复行={}",
+                batchNo, if (replaceAll) "清空导入" else "更新导入",
+                written, skipped, duplicateSkipped
+            )
             return BoxStockImportResult(
                 success = true,
                 batchNo = batchNo,
-                totalRows = written,
+                totalRows = written + skippedInWrite,
                 imported = written,
-                skipped = skipped,
-                message = "导入完成：覆盖写入 $written 行，跳过空行 $skipped"
+                skipped = skipped + duplicateSkipped,
+                message = if (replaceAll) {
+                    "导入完成：覆盖写入 $written 行，跳过空行 $skipped 行、重复行 $duplicateSkipped 行"
+                } else {
+                    "更新导入完成：写入/更新 $written 行，跳过空行 $skipped 行、重复行 $duplicateSkipped 行（未在文件中的旧库存保留）"
+                }
             )
         } finally {
-            runCatching {
-                if (Files.exists(tempDir)) {
-                    Files.walk(tempDir).sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
-                }
-            }
+            deleteRecursively(tempDir)
         }
     }
 
@@ -246,13 +247,46 @@ class BoxStockImportService(
         val unitPrice: BigDecimal?,
         val amount: BigDecimal?,
         val supplierName: String?,
-        val systemBoxNo: String
+        val systemBoxNo: String,
+        /** 与前面行同「系统箱号+商品编码」 */
+        val duplicated: Boolean
     )
+
+    /**
+     * 统一扫描入口：逐个 Excel、逐个 sheet 的表头校验 + 行回调。
+     * 缺列的 sheet 直接记错并跳过后续行。
+     */
+    private fun scanFiles(
+        files: List<Path>,
+        addError: (String) -> Unit,
+        onRow: (sheetName: String, header: Map<String, Int>, rowNum: Int, values: Array<String?>) -> Unit
+    ) {
+        for (path in files) {
+            var header: Map<String, Int> = emptyMap()
+            var sheetValid = false
+            ExcelStreamReader.scan(path, allSheets = true, handler = object : ExcelSheetHandler {
+                override fun onHeader(sheetName: String, headerMap: Map<String, Int>) {
+                    header = headerMap
+                    val missing = requiredHeaders.filter { it !in headerMap }
+                    sheetValid = missing.isEmpty()
+                    if (!sheetValid) {
+                        addError("工作表「$sheetName」缺少必需列：${missing.joinToString("、")}")
+                    }
+                }
+
+                override fun onRow(sheetName: String, rowNum: Int, values: Array<String?>) {
+                    if (!sheetValid) return
+                    onRow(sheetName, header, rowNum, values)
+                }
+            })
+        }
+    }
 
     private fun isBlankRow(header: Map<String, Int>, values: Array<String?>): Boolean =
         header.values.none { idx -> !values.getOrNull(idx).isNullOrBlank() }
 
     private fun parseRow(
+        sheetName: String,
         rowNum: Int,
         header: Map<String, Int>,
         values: Array<String?>,
@@ -262,7 +296,8 @@ class BoxStockImportService(
         fun cell(name: String): String? =
             header[name]?.let { idx -> values.getOrNull(idx)?.trim()?.ifEmpty { null } }
 
-        val label = "第${rowNum + 1}行"
+        val label = "「$sheetName」第${rowNum + 1}行"
+        fun addErrorIfNeeded(prefix: String, message: String) = addError("$prefix：$message")
         val stockType = cell("库存类型")
         val productCode = cell("商品编码")
         val productName = cell("名称")
@@ -270,20 +305,21 @@ class BoxStockImportService(
         val warehouseName = cell("所在仓库")
         val systemBoxNo = cell("系统箱号")
 
-        if (productCode == null) addError("$label：商品编码为空")
-        if (systemBoxNo == null) addError("$label：系统箱号为空")
+        if (productCode == null) {
+            addErrorIfNeeded(label, "商品编码为空")
+        }
+        if (systemBoxNo == null) {
+            addErrorIfNeeded(label, "系统箱号为空")
+        }
         if (productCode == null || systemBoxNo == null) return null
 
-        val key = "$systemBoxNo|$productCode"
-        if (!seenKeys.add(key)) {
-            addError("$label：系统箱号+商品编码重复：$key")
-        }
+        val duplicated = !seenKeys.add("$systemBoxNo\u0000$productCode")
 
         fun parseIntField(raw: String?, field: String, default: Int = 0): Int = when {
             raw.isNullOrBlank() -> default
             else -> raw.toIntOrNull() ?: raw.toBigDecimalOrNull()?.toInt()
                 ?: run {
-                    addError("$label：$field 不是整数：$raw")
+                    addErrorIfNeeded(label, "$field 不是整数：$raw")
                     default
                 }
         }
@@ -292,7 +328,7 @@ class BoxStockImportService(
             raw.isNullOrBlank() -> null
             else -> raw.toIntOrNull() ?: raw.toBigDecimalOrNull()?.toInt()
                 ?: run {
-                    addError("$label：$field 不是整数：$raw")
+                    addErrorIfNeeded(label, "$field 不是整数：$raw")
                     null
                 }
         }
@@ -301,7 +337,7 @@ class BoxStockImportService(
             raw.isNullOrBlank() -> null
             else -> raw.toBigDecimalOrNull()
                 ?: run {
-                    addError("$label：$field 不是数字：$raw")
+                    addErrorIfNeeded(label, "$field 不是数字：$raw")
                     null
                 }
         }
@@ -312,7 +348,7 @@ class BoxStockImportService(
                 runCatching { return LocalDateTime.parse(raw, fmt) }
                 runCatching { return LocalDate.parse(raw, fmt).atStartOfDay() }
             }
-            addError("$label：$field 格式非法：$raw")
+            addErrorIfNeeded(label, "$field 格式非法：$raw")
             return null
         }
 
@@ -341,8 +377,51 @@ class BoxStockImportService(
             unitPrice = parseDecimal(cell("单价"), "单价"),
             amount = parseDecimal(cell("金额"), "金额"),
             supplierName = cell("普通商品资料供应商"),
-            systemBoxNo = systemBoxNo
+            systemBoxNo = systemBoxNo,
+            duplicated = duplicated
         )
+    }
+
+    /**
+     * 解开上传文件为临时目录下的 Excel 路径列表。
+     * zip 逐个 entry 流式落盘，Excel 直接复制，全程不整份读进内存。
+     */
+    private fun extractExcelFiles(file: MultipartFile, tempDir: Path): List<Path> {
+        val fileName = file.originalFilename?.lowercase() ?: ""
+        if (!fileName.endsWith(".zip")) {
+            val target = tempDir.resolve("upload.xlsx")
+            file.inputStream.use { input -> Files.newOutputStream(target).use { input.copyTo(it) } }
+            return listOf(target)
+        }
+
+        val result = ArrayList<Path>()
+        file.inputStream.use { input ->
+            ZipInputStream(input).use { zis ->
+                var entry = zis.nextEntry
+                var index = 0
+                while (entry != null) {
+                    val entryName = entry.name.substringAfterLast('/').lowercase()
+                    if (!entry.isDirectory &&
+                        (entryName.endsWith(".xlsx") || entryName.endsWith(".xls")) &&
+                        !entryName.startsWith("~$")
+                    ) {
+                        val target = tempDir.resolve("entry-${index++}-$entryName")
+                        Files.newOutputStream(target).use { output -> zis.copyTo(output) }
+                        result.add(target)
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+        }
+        return result
+    }
+
+    private fun deleteRecursively(dir: Path) {
+        runCatching {
+            if (!Files.exists(dir)) return
+            Files.walk(dir).sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        }
     }
 
     /** 批次号：B + yyyyMMddHHmmss + 3 位随机 */

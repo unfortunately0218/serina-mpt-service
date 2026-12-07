@@ -42,6 +42,7 @@ class ProductService(
     private val productSalesStatsService: ProductSalesStatsService,
     private val productSalesTierService: ProductSalesTierService,
     private val productLockService: ProductLockService,
+    private val productClearanceService: ProductClearanceService,
     private val aikucunUploadStatusService: AikucunUploadStatusService,
     private val fileStorageService: FileStorageService,
     private val productMsnPriceService: ProductMsnPriceService,
@@ -261,6 +262,7 @@ class ProductService(
         reservedPlatform: List<String>? = null,
         seasons: List<String>? = null,
         offlineStyle: Boolean? = null,
+        clearance: Boolean? = null,
         sortField: String? = null,
         sortOrder: String? = null
     ): Page<ProductListVO> {
@@ -277,7 +279,8 @@ class ProductService(
             name, osn, msn, category, brandSn, supplier, supplierCode, status,
             aikucunUploaded = aikucunUploaded, tags = tags,
             salesTier = salesTier, exclusivePlatform = exclusivePlatform, reservedPlatform = reservedPlatform,
-            osnRestrict = seasonOsns, offlineStyle = offlineStyle, offlinePrefixes = offlinePrefixes
+            osnRestrict = seasonOsns, offlineStyle = offlineStyle, offlinePrefixes = offlinePrefixes,
+            clearance = clearance
         )
 
         val field = sortField?.trim()
@@ -289,7 +292,8 @@ class ProductService(
         // 数字维度排序：价格/库存/销量来自多表聚合，逐行写进 SQL 代价高，
         // 这里对全量命中行取轻量实体后内存排序，再只装配当前页。
         val all = productMapper.selectList(wrapper)
-        val sorted = sortProducts(all, field, !sortOrder.equals("desc", ignoreCase = true))
+        val clearanceNames = productClearanceService.startedPlanNames(all.map { it.osn })
+        val sorted = sortProducts(all, field, !sortOrder.equals("desc", ignoreCase = true), clearanceNames.keys)
         val from = ((pageNum - 1).coerceAtLeast(0) * pageSize).coerceAtLeast(0)
         val pageRows = if (from >= sorted.size) {
             emptyList()
@@ -327,6 +331,8 @@ class ProductService(
         val tierMap = productSalesTierService.mapByOsns(osns)
         // 独占 / 保留标签
         val lockMap = productLockService.mapByOsns(osns)
+        // 清仓标签：已推进计划中审批允许清仓的款
+        val clearanceNames = productClearanceService.startedPlanNames(osns)
         val shopOnMap = productShopShelfService.countOnShelfByOsns(osns)
         val aikucunUploadedOsns = aikucunUploadStatusService.uploadedOsns(osns)
         // 款内各货号的含税成本 / 唯品会底价（货号维度，前端聚合展示）
@@ -362,6 +368,7 @@ class ProductService(
                 salesTier = tierMap[product.osn],
                 exclusive = lockMap[product.osn]?.exclusive,
                 reserved = lockMap[product.osn]?.reserved ?: emptyList(),
+                clearancePlanName = clearanceNames[product.osn],
                 msnPrices = priceMap[product.osn] ?: emptyList(),
                 skuPrices = skuPrices,
                 availableStock = skuPrices.sumOf { it.stock },
@@ -481,7 +488,8 @@ class ProductService(
     private fun sortProducts(
         items: List<ProductEntity>,
         field: String,
-        asc: Boolean
+        asc: Boolean,
+        clearanceOsns: Set<String> = emptySet()
     ): List<ProductEntity> {
         if (items.isEmpty()) return items
         val osns = items.map { it.osn }
@@ -508,15 +516,22 @@ class ProductService(
         }
         val dir = if (asc) 1 else -1
         return items.sortedWith { a, b ->
+            // 清仓款始终置顶，不受当前排序字段影响
+            val ca = if (a.osn in clearanceOsns) 0 else 1
+            val cb = if (b.osn in clearanceOsns) 0 else 1
             val ka = keyOf(a)
             val kb = keyOf(b)
-            val c = when {
+            val byField = when {
                 ka == null && kb == null -> 0
                 ka == null -> 1
                 kb == null -> -1
                 else -> ka.compareTo(kb) * dir
             }
-            if (c != 0) c else (b.id ?: 0).compareTo(a.id ?: 0)
+            when {
+                ca != cb -> ca.compareTo(cb)
+                byField != 0 -> byField
+                else -> (b.id ?: 0).compareTo(a.id ?: 0)
+            }
         }
     }
 
@@ -659,7 +674,8 @@ class ProductService(
         reservedPlatform: List<String>? = null,
         osnRestrict: List<String>? = null,
         offlineStyle: Boolean? = null,
-        offlinePrefixes: List<String>? = null
+        offlinePrefixes: List<String>? = null,
+        clearance: Boolean? = null
     ): QueryWrapper<ProductEntity> {
         val wrapper = QueryWrapper<ProductEntity>()
         if (!ids.isNullOrEmpty()) {
@@ -718,6 +734,13 @@ class ProductService(
             applyLockFilter(wrapper, "product_exclusive", exclusivePlatform)
             applyLockFilter(wrapper, "product_reserved", reservedPlatform)
 
+            // 清仓款：已推进计划中审批允许清仓的款
+            if (clearance != null) {
+                wrapper.apply(
+                    if (clearance) CLEARANCE_EXISTS_SQL else "NOT $CLEARANCE_EXISTS_SQL"
+                )
+            }
+
             // 线下款：货号前缀命中「主仓（线下款）」分仓规则（线上款取反）
             if (offlineStyle != null && !offlinePrefixes.isNullOrEmpty()) {
                 val expr = offlinePrefixes.indices.joinToString(" OR ") { "msn LIKE CONCAT({$it}, '%')" }
@@ -746,7 +769,7 @@ class ProductService(
                 }
             }
         }
-        return wrapper.orderByDesc("id")
+        return wrapper.orderByDesc(CLEARANCE_ORDER_SQL).orderByDesc("id")
     }
 
     private fun normalizeFilterValues(values: List<String>?): List<String> =
@@ -887,6 +910,18 @@ private const val FILTER_COLLATION = "utf8mb4_0900_ai_ci"
 
 /** 平台独占/保留筛选中表示「未设置」的特殊值 */
 private const val FILTER_NONE = "NONE"
+
+/** 清仓款：已推进计划中审批允许清仓的款 */
+private const val CLEARANCE_EXISTS_SQL =
+    "EXISTS (SELECT 1 FROM product_clearance_plan_style cps " +
+        "JOIN product_clearance_plan cp ON cp.id = cps.plan_id " +
+        "WHERE cps.osn = product.osn AND cps.status = 1 AND cp.status = 3)"
+
+/** 列表默认排序：清仓款置顶 */
+private const val CLEARANCE_ORDER_SQL =
+    "(EXISTS (SELECT 1 FROM product_clearance_plan_style cps " +
+        "JOIN product_clearance_plan cp ON cp.id = cps.plan_id " +
+        "WHERE cps.osn = product.osn AND cps.status = 1 AND cp.status = 3))"
 
 /** 列表可排序的数字维度（白名单，前端表头 prop 与之一致） */
 private val SORTABLE_FIELDS = setOf(

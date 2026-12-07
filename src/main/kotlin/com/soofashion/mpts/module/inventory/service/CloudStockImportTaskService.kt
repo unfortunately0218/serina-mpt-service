@@ -37,11 +37,13 @@ class CloudStockImportTaskService(
 ) {
     private val log = LoggerFactory.getLogger(CloudStockImportTaskService::class.java)
 
-    fun submit(key: String, fileName: String, operator: String): Long {
+    fun submit(key: String, fileName: String, operator: String, mode: String? = null): Long {
+        val normalizedMode = if (mode?.trim().equals("UPDATE", ignoreCase = true)) "UPDATE" else "CLEAR"
         val task = ImportTaskEntity(
             taskType = "CLOUD_STOCK",
             storageKey = key,
             fileName = fileName,
+            payloadJson = objectMapper.writeValueAsString(mapOf("mode" to normalizedMode)),
             createdBy = operator
         )
         importTaskMapper.insert(task)
@@ -77,8 +79,16 @@ class CloudStockImportTaskService(
             // 大文件落临时文件，解析侧按需读流，避免整份进堆
             val fileName = task.fileName.ifBlank { TempFileMultipartFile.fileNameOf(task.storageKey) }
             val suffix = "." + task.storageKey.substringAfterLast('.', "tmp").take(8)
+            // 导入模式存在 payload_json：UPDATE=更新导入，缺省/CLEAR=清空导入
+            val updateMode = runCatching {
+                task.payloadJson?.takeIf { it.isNotBlank() }?.let { json ->
+                    objectMapper.readValue(json, Map::class.java)["mode"]?.toString()
+                }?.equals("UPDATE", ignoreCase = true) == true
+            }.getOrDefault(false)
             TempFileMultipartFile.of(fileStorageService.open(task.storageKey), fileName, suffix).use { file ->
-                val result: CloudStockImportResult = cloudStockImportService.importExcel(file, operator) { percent, message ->
+                val result: CloudStockImportResult = cloudStockImportService.importExcel(
+                    file, operator, replaceAll = !updateMode
+                ) { percent, message ->
                     progressRegistry.update(taskId, percent, message)
                 }
                 if (result.success) {

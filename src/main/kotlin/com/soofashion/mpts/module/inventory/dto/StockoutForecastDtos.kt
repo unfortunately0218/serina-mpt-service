@@ -59,6 +59,7 @@ data class StockoutMsnRow(
     val leadTimeDays: Int = 10,
     val mainStock: Int = 0,
     val purchaseStock: Int = 0,
+    val tmallStock: Int = 0,
     val boxStock: Int = 0,
     val cloudStock: Int = 0,
     val totalStock: Int = 0,
@@ -98,6 +99,7 @@ data class StockoutBarcodeRow(
     val barcode: String = "",
     val mainStock: Int = 0,
     val purchaseStock: Int = 0,
+    val tmallStock: Int = 0,
     val boxStock: Int = 0,
     val cloudStock: Int = 0,
     val totalStock: Int = 0,
@@ -147,11 +149,12 @@ data class BarcodeStockRow(
     var stock: Int = 0
 )
 
-/** 箱及仓位库存按条码汇总（一次查询同时取主仓与进货仓，避免两次全表聚合） */
+/** 箱及仓位库存按条码汇总（一次查询同时取主仓 / 进货仓 / 天猫仓，避免多次全表聚合） */
 data class BoxStockRow(
     var barcode: String = "",
     var mainStock: Int = 0,
-    var purchaseStock: Int = 0
+    var purchaseStock: Int = 0,
+    var tmallStock: Int = 0
 )
 
 /** 云仓分仓库存 */
@@ -203,6 +206,7 @@ data class StockoutDashboard(
     val totalStock: Long = 0,
     val mainStock: Long = 0,
     val purchaseStock: Long = 0,
+    val tmallStock: Long = 0,
     val cloudStock: Long = 0,
     val totalMsnCount: Int = 0,
     val outOfStockCount: Int = 0,

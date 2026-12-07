@@ -29,17 +29,19 @@ class BoxStockController(
 ) {
 
     /**
-     * 提交导入任务：分片上传拿到存储 key 后调用，异步解析并整表覆盖。
+     * 提交导入任务：分片上传拿到存储 key 后调用，异步解析。
+     * mode：CLEAR 清空导入（默认，整表覆盖）/ UPDATE 更新导入（按唯一键 upsert）。
      */
     @OperationLog(module = "库存管理", action = "提交箱及仓位库存导入任务")
     @RequiresPermission("inventory:box-stock:import")
     @PostMapping("/import/task")
     fun importTask(
         @RequestParam("key") key: String,
-        @RequestParam(value = "fileName", required = false, defaultValue = "") fileName: String
+        @RequestParam(value = "fileName", required = false, defaultValue = "") fileName: String,
+        @RequestParam(value = "mode", required = false, defaultValue = "CLEAR") mode: String
     ): ResponseResult<Long> {
         return try {
-            ResponseResult.success(importTaskService.submit(key, fileName, currentUsername()))
+            ResponseResult.success(importTaskService.submit(key, fileName, currentUsername(), mode))
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "提交库存导入任务失败")
         }
