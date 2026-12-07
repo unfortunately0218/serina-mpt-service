@@ -8,7 +8,7 @@ import com.soofashion.mpts.common.mq.TaskQueue
 import com.soofashion.mpts.module.compass.dto.CompassImportResult
 import com.soofashion.mpts.module.product.dao.ImportTaskMapper
 import com.soofashion.mpts.module.product.entity.ImportTaskEntity
-import com.soofashion.mpts.module.product.support.InMemoryMultipartFile
+import com.soofashion.mpts.module.product.support.TempFileMultipartFile
 import com.soofashion.mpts.module.storage.service.FileStorageService
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Qualifier
@@ -72,21 +72,21 @@ class CompassImportTaskService(
         val operator = task.createdBy.ifBlank { "system" }
         updateStatus(taskId, "PROCESSING")
         try {
-            val bytes = fileStorageService.open(task.storageKey).use { it.readAllBytes() }
-            val file = InMemoryMultipartFile(
-                bytes,
-                task.fileName.ifBlank { InMemoryMultipartFile.fileNameOf(task.storageKey) }
-            )
-            val result: CompassImportResult = compassSalesImportService.importExcel(file, operator)
-            val json = objectMapper.writeValueAsString(result)
-            importTaskMapper.update(
-                null,
-                UpdateWrapper<ImportTaskEntity>().eq("id", taskId)
-                    .set("status", "COMPLETED")
-                    .set("result_json", json)
-            )
-            if (result.success) {
-                enqueuePostTasks(result.batchNo)
+            // 大文件落临时文件后再交给解析器，避免整份文件读进堆
+            val fileName = task.fileName.ifBlank { TempFileMultipartFile.fileNameOf(task.storageKey) }
+            val suffix = "." + task.storageKey.substringAfterLast('.', "tmp").take(8)
+            TempFileMultipartFile.of(fileStorageService.open(task.storageKey), fileName, suffix).use { file ->
+                val result: CompassImportResult = compassSalesImportService.importExcel(file, operator)
+                val json = objectMapper.writeValueAsString(result)
+                importTaskMapper.update(
+                    null,
+                    UpdateWrapper<ImportTaskEntity>().eq("id", taskId)
+                        .set("status", "COMPLETED")
+                        .set("result_json", json)
+                )
+                if (result.success) {
+                    enqueuePostTasks(result.batchNo)
+                }
             }
         } catch (e: Exception) {
             log.error("罗盘销售导入任务 {} 执行失败", taskId, e)

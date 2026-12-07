@@ -122,6 +122,23 @@ class FileStorageService(
 
     fun open(key: String): InputStream = provider().openInputStream(key)
 
+    /**
+     * 流式复制存储对象到本地临时文件，供大文件解析使用（如 POI 事件模型）。
+     * 调用方负责删除返回的临时文件。
+     */
+    fun toTempFile(key: String, suffix: String = ".tmp"): java.nio.file.Path {
+        val temp = java.nio.file.Files.createTempFile("mpts-storage-", suffix)
+        try {
+            open(key).use { input ->
+                java.nio.file.Files.newOutputStream(temp).use { output -> input.copyTo(output) }
+            }
+            return temp
+        } catch (e: Exception) {
+            runCatching { java.nio.file.Files.deleteIfExists(temp) }
+            throw e
+        }
+    }
+
     /** 写库前：把"URL 或 key"归一化为存储 key */
     fun normalizeKey(raw: String): String = provider().toKey(raw)
 

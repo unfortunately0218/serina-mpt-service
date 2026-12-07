@@ -553,6 +553,10 @@ class CompassSalesImportService(
     // ===================== 文件工具 =====================
 
     private fun copyToTempFile(file: MultipartFile): File {
+        // 已是落盘文件（任务队列通道下传）就直接复用，省掉一次整文件复制
+        if (file is com.soofashion.mpts.module.product.support.TempFileMultipartFile) {
+            return file.path.toFile()
+        }
         val temp = Files.createTempFile("mpts-compass-", ".tmp").toFile()
         try {
             file.inputStream.use { input ->

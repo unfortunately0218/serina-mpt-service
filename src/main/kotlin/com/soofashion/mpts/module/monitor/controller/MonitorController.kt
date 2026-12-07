@@ -5,11 +5,11 @@ import com.soofashion.mpts.common.vo.ResponseResult
 import com.soofashion.mpts.module.monitor.service.DataSourceMetricsService
 import com.soofashion.mpts.module.monitor.service.HttpMetricsService
 import com.soofashion.mpts.module.monitor.service.LogMetricsService
+import com.soofashion.mpts.module.monitor.service.MonitorOverviewService
 import com.soofashion.mpts.module.monitor.service.RedisMetricsService
 import com.soofashion.mpts.module.monitor.service.SystemMetricsService
 import com.soofashion.mpts.module.monitor.service.ThreadMetricsService
 import com.soofashion.mpts.module.monitor.vo.DataSourceDetailVO
-import com.soofashion.mpts.module.monitor.vo.HealthVO
 import com.soofashion.mpts.module.monitor.vo.HttpDetailVO
 import com.soofashion.mpts.module.monitor.vo.JvmDetailVO
 import com.soofashion.mpts.module.monitor.vo.LogPageVO
@@ -38,6 +38,7 @@ import java.nio.charset.StandardCharsets
 @RestController
 @RequestMapping("/api/monitor")
 class MonitorController(
+    private val overviewService: MonitorOverviewService,
     private val systemMetricsService: SystemMetricsService,
     private val threadMetricsService: ThreadMetricsService,
     private val httpMetricsService: HttpMetricsService,
@@ -46,48 +47,15 @@ class MonitorController(
     private val logMetricsService: LogMetricsService
 ) {
 
+    /**
+     * 运行总览。
+     *
+     * 采集与限时缓存在 [MonitorOverviewService] 内完成：磁盘/数据库/Redis 并行采集，
+     * 单项超过 1.5 秒即回退上一次缓存，避免某一项卡住把整个接口拖到前端超时。
+     */
     @RequiresPermission("monitor:service:view")
     @GetMapping("/overview")
-    fun overview(): ResponseResult<OverviewVO> = safe {
-        val app = systemMetricsService.appInfo()
-        val os = systemMetricsService.osInfo()
-        val cpu = systemMetricsService.cpu()
-        val memory = systemMetricsService.memory()
-        val jvm = systemMetricsService.jvmSummary()
-        val disks = systemMetricsService.disks()
-        val datasource = dataSourceMetricsService.summary()
-        val redis = redisMetricsService.summary()
-        val http = httpMetricsService.summary()
-
-        val issues = ArrayList<String>()
-        if (jvm.heapUsagePercent >= 85.0) issues.add("JVM 堆内存使用率 ${jvm.heapUsagePercent}%")
-        if (!datasource.available) issues.add("数据库连接不可用")
-        if (!redis.available) issues.add("Redis 不可用")
-        if (cpu.systemCpuLoad >= 0.9) issues.add("系统 CPU 负载 ${(cpu.systemCpuLoad * 100).toInt()}%")
-        disks.filter { it.usagePercent >= 90.0 }.forEach {
-            issues.add("磁盘 ${it.path} 使用率 ${it.usagePercent}%")
-        }
-
-        val status = when {
-            !datasource.available || !redis.available -> "DOWN"
-            issues.isNotEmpty() -> "WARN"
-            else -> "UP"
-        }
-
-        OverviewVO(
-            timestamp = System.currentTimeMillis(),
-            app = app,
-            os = os,
-            cpu = cpu,
-            memory = memory,
-            jvm = jvm,
-            disks = disks,
-            datasource = datasource,
-            redis = redis,
-            http = http,
-            health = HealthVO(status, issues)
-        )
-    }
+    fun overview(): ResponseResult<OverviewVO> = safe { overviewService.overview() }
 
     @RequiresPermission("monitor:service:view")
     @GetMapping("/jvm")

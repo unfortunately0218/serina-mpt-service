@@ -3,6 +3,7 @@ package com.soofashion.mpts.module.product.service
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page
 import com.soofashion.mpts.module.aikucun.service.AikucunUploadStatusService
+import com.soofashion.mpts.module.compass.dao.WarehousePrefixConfigMapper
 import com.soofashion.mpts.module.product.dao.ProductImageMapper
 import com.soofashion.mpts.module.product.dao.ProductMapper
 import com.soofashion.mpts.module.product.dao.ProductSkuMapper
@@ -39,9 +40,12 @@ class ProductService(
     private val productShopShelfService: ProductShopShelfService,
     private val productBrandService: ProductBrandService,
     private val productSalesStatsService: ProductSalesStatsService,
+    private val productSalesTierService: ProductSalesTierService,
+    private val productLockService: ProductLockService,
     private val aikucunUploadStatusService: AikucunUploadStatusService,
     private val fileStorageService: FileStorageService,
     private val productMsnPriceService: ProductMsnPriceService,
+    private val warehousePrefixConfigMapper: WarehousePrefixConfigMapper,
     private val objectMapper: ObjectMapper
 ) {
 
@@ -190,6 +194,8 @@ class ProductService(
     @Transactional
     fun delete(id: Long): Boolean {
         val exist = getById(id) ?: throw IllegalArgumentException("商品不存在：$id")
+        // 设置了独占/保留的款不允许删除
+        productLockService.assertDeletable(listOf(exist.osn))
         // 并行删除图片存储文件，大幅提速
         val imageKeys = productImageMapper.selectList(
             QueryWrapper<ProductImageEntity>().eq("osn", exist.osn)
@@ -249,17 +255,63 @@ class ProductService(
         supplierCode: List<String>? = null,
         status: Int? = null,
         aikucunUploaded: Boolean? = null,
-        tags: List<String>? = null
+        tags: List<String>? = null,
+        salesTier: List<String>? = null,
+        exclusivePlatform: List<String>? = null,
+        reservedPlatform: List<String>? = null,
+        seasons: List<String>? = null,
+        offlineStyle: Boolean? = null,
+        sortField: String? = null,
+        sortOrder: String? = null
     ): Page<ProductListVO> {
+        // 季节由款号推导（库里 seasons 列多为空），先算出命中的款号再交给 SQL 过滤
+        val seasonOsns = resolveOsnsBySeasons(seasons)
+        if (seasonOsns != null && seasonOsns.isEmpty()) {
+            return Page<ProductListVO>(pageNum, pageSize, 0).also { it.records = emptyList() }
+        }
+        val offlinePrefixes = if (offlineStyle != null) offlineStylePrefixes() else null
+        if (offlineStyle == true && offlinePrefixes.isNullOrEmpty()) {
+            return Page<ProductListVO>(pageNum, pageSize, 0).also { it.records = emptyList() }
+        }
         val wrapper = buildListWrapper(
             name, osn, msn, category, brandSn, supplier, supplierCode, status,
-            aikucunUploaded = aikucunUploaded, tags = tags
+            aikucunUploaded = aikucunUploaded, tags = tags,
+            salesTier = salesTier, exclusivePlatform = exclusivePlatform, reservedPlatform = reservedPlatform,
+            osnRestrict = seasonOsns, offlineStyle = offlineStyle, offlinePrefixes = offlinePrefixes
         )
-        val page = Page<ProductEntity>(pageNum, pageSize)
-        val result = productMapper.selectPage(page, wrapper)
 
+        val field = sortField?.trim()
+        if (field == null || field !in SORTABLE_FIELDS) {
+            val result = productMapper.selectPage(Page<ProductEntity>(pageNum, pageSize), wrapper)
+            return assemblePage(result.records, pageNum, pageSize, result.total)
+        }
+
+        // 数字维度排序：价格/库存/销量来自多表聚合，逐行写进 SQL 代价高，
+        // 这里对全量命中行取轻量实体后内存排序，再只装配当前页。
+        val all = productMapper.selectList(wrapper)
+        val sorted = sortProducts(all, field, !sortOrder.equals("desc", ignoreCase = true))
+        val from = ((pageNum - 1).coerceAtLeast(0) * pageSize).coerceAtLeast(0)
+        val pageRows = if (from >= sorted.size) {
+            emptyList()
+        } else {
+            val start = from.toInt()
+            val end = minOf(start + pageSize, sorted.size.toLong()).toInt()
+            sorted.subList(start, end)
+        }
+        return assemblePage(pageRows, pageNum, pageSize, sorted.size.toLong())
+    }
+
+    /**
+     * 装配列表 VO：图片、SKU 状态、销量、分层、独占/保留、价格等按 osn 批量取。
+     */
+    private fun assemblePage(
+        records: List<ProductEntity>,
+        pageNum: Long,
+        pageSize: Long,
+        total: Long
+    ): Page<ProductListVO> {
         // 批量取封面图（优先列表图 50 号，回退主图 1 号），按 osn 映射
-        val listImages = productImageService.listCoverByOsns(result.records.map { it.osn })
+        val listImages = productImageService.listCoverByOsns(records.map { it.osn })
         val rawUrls = listImages.map { it.url }
         val coverUrls = fileStorageService.resolveUrls(rawUrls)
         val thumbUrls = fileStorageService.thumbnailUrls(rawUrls, LIST_THUMB_WIDTH, LIST_THUMB_HEIGHT)
@@ -268,17 +320,23 @@ class ProductService(
         }.groupBy { it.image.osn }
 
         // 款级/货号级 SKU 上架状态 + 近 7/30 天平台销量，均按 osn 映射
-        val osns = result.records.map { it.osn }
+        val osns = records.map { it.osn }
         val statusMap = productSkuService.listStatusSnapshotsByOsns(osns)
         val salesMap = productSalesStatsService.statsByOsn(osns)
+        // 销售分层（用户在列表点「计算销售分层」后落库的结果）
+        val tierMap = productSalesTierService.mapByOsns(osns)
+        // 独占 / 保留标签
+        val lockMap = productLockService.mapByOsns(osns)
         val shopOnMap = productShopShelfService.countOnShelfByOsns(osns)
         val aikucunUploadedOsns = aikucunUploadStatusService.uploadedOsns(osns)
         // 款内各货号的含税成本 / 唯品会底价（货号维度，前端聚合展示）
         val priceMap = productMsnPriceService.mapByOsns(osns)
         // 款内全部 SKU 的四项价格（市场价 / 销售价 / 含税成本 / 唯品会底价）
         val skuPriceMap = productSkuService.listPriceSnapshotsByOsns(osns)
+        // 线下款判定：货号前缀命中「主仓（线下款）」分仓规则
+        val offlinePrefixes = offlineStylePrefixes()
 
-        val vos = result.records.map { product ->
+        val vos = records.map { product ->
             // 季节始终按款号推导展示，兼容历史商品上手工填写的旧值
             product.seasons = resolveSeason(product.osn)
             val cover = imageMap[product.osn]?.firstOrNull()
@@ -301,12 +359,18 @@ class ProductService(
                 },
                 aikucunUploaded = aikucunUploadStatusService.normalize(product.osn) in aikucunUploadedOsns,
                 sales = salesMap[product.osn] ?: ProductSalesVO(),
+                salesTier = tierMap[product.osn],
+                exclusive = lockMap[product.osn]?.exclusive,
+                reserved = lockMap[product.osn]?.reserved ?: emptyList(),
                 msnPrices = priceMap[product.osn] ?: emptyList(),
                 skuPrices = skuPrices,
-                availableStock = skuPrices.sumOf { it.stock }
+                availableStock = skuPrices.sumOf { it.stock },
+                offlineStyle = product.msn?.let { msn ->
+                    msn.isNotBlank() && offlinePrefixes.any { msn.trim().startsWith(it) }
+                } ?: false
             )
         }
-        val voPage = Page<ProductListVO>(pageNum, pageSize, result.total)
+        val voPage = Page<ProductListVO>(pageNum, pageSize, total)
         voPage.records = vos
         return voPage
     }
@@ -323,11 +387,137 @@ class ProductService(
         brandSn: List<String>? = null,
         supplier: List<String>? = null,
         supplierCode: List<String>? = null,
-        status: Int? = null
+        status: Int? = null,
+        salesTier: List<String>? = null,
+        exclusivePlatform: List<String>? = null,
+        reservedPlatform: List<String>? = null,
+        seasons: List<String>? = null,
+        offlineStyle: Boolean? = null
     ): List<ProductEntity> {
+        val seasonOsns = resolveOsnsBySeasons(seasons)
+        if (seasonOsns != null && seasonOsns.isEmpty()) return emptyList()
+        val offlinePrefixes = if (offlineStyle != null) offlineStylePrefixes() else null
+        if (offlineStyle == true && offlinePrefixes.isNullOrEmpty()) return emptyList()
         return productMapper.selectList(
-            buildListWrapper(name, osn, msn, category, brandSn, supplier, supplierCode, status, ids)
+            buildListWrapper(
+                name, osn, msn, category, brandSn, supplier, supplierCode, status, ids,
+                salesTier = salesTier, exclusivePlatform = exclusivePlatform, reservedPlatform = reservedPlatform,
+                osnRestrict = seasonOsns, offlineStyle = offlineStyle, offlinePrefixes = offlinePrefixes
+            )
         ).onEach { it.seasons = resolveSeason(it.osn) }
+    }
+
+    /**
+     * 货盘表导出：一行一款，直接复用列表装配逻辑（含 SKU 价格、库存、销量、分层、独占/保留）
+     */
+    fun listForOffering(
+        ids: List<Long>? = null,
+        name: String? = null,
+        osn: List<String>? = null,
+        msn: List<String>? = null,
+        category: List<String>? = null,
+        brandSn: List<String>? = null,
+        supplier: List<String>? = null,
+        supplierCode: List<String>? = null,
+        status: Int? = null,
+        salesTier: List<String>? = null,
+        exclusivePlatform: List<String>? = null,
+        reservedPlatform: List<String>? = null,
+        seasons: List<String>? = null,
+        offlineStyle: Boolean? = null
+    ): List<ProductListVO> {
+        val products = listForExport(
+            ids = ids, name = name, osn = osn, msn = msn, category = category, brandSn = brandSn,
+            supplier = supplier, supplierCode = supplierCode, status = status,
+            salesTier = salesTier, exclusivePlatform = exclusivePlatform, reservedPlatform = reservedPlatform,
+            seasons = seasons, offlineStyle = offlineStyle
+        )
+        if (products.isEmpty()) return emptyList()
+        val total = products.size.toLong()
+        return assemblePage(products, 1, total, total).records
+    }
+
+    /**
+     * 线下款前缀：分仓配置中归属「主仓（线下款）」的款号前缀（与断货预估同口径）
+     */
+    private fun offlineStylePrefixes(): List<String> =
+        warehousePrefixConfigMapper.selectList(null)
+            .map { it.prefix.trim() to it.warehouseName.trim() }
+            .filter { (prefix, warehouse) -> prefix.isNotEmpty() && warehouse == OFFLINE_WAREHOUSE }
+            .map { it.first }
+            .distinct()
+            .sortedByDescending { it.length }
+
+    /**
+     * 季节选项（筛选下拉）：季节由款号推导，库里无独立列，故按全量款号算出去重
+     */
+    fun listSeasons(): List<String> {
+        val seasons = productMapper.selectList(QueryWrapper<ProductEntity>().select("osn"))
+            .map { resolveSeason(it.osn) }
+            .filter { it.isNotBlank() }
+            .distinct()
+        return seasons.sortedWith(
+            compareByDescending<String> { it.take(4).toIntOrNull() ?: 0 }
+                .thenByDescending { SEASON_ORDER[it.drop(4)] ?: 0 }
+        )
+    }
+
+    /**
+     * 把季节条件翻译成款号集合：命中为空表示筛选后无数据，null 表示未按季节筛选
+     */
+    private fun resolveOsnsBySeasons(seasons: List<String>?): List<String>? {
+        val wanted = normalizeFilterValues(seasons).toSet()
+        if (wanted.isEmpty()) return null
+        return productMapper.selectList(QueryWrapper<ProductEntity>().select("osn"))
+            .map { it.osn }
+            .filter { resolveSeason(it) in wanted }
+            .distinct()
+    }
+
+    /**
+     * 数字维度排序：价格 / 库存 / 销量取款内聚合值（价格取最小值，与列表区间展示的左端一致），
+     * 空值统一排末尾，同值按 id 倒序保持稳定。
+     */
+    private fun sortProducts(
+        items: List<ProductEntity>,
+        field: String,
+        asc: Boolean
+    ): List<ProductEntity> {
+        if (items.isEmpty()) return items
+        val osns = items.map { it.osn }
+        val skuPrices = if (field == "costPrice" || field == "floorPrice" || field == "stock") {
+            productSkuService.listPriceSnapshotsByOsns(osns)
+        } else {
+            emptyMap()
+        }
+        val sales = if (field == "sales7d" || field == "sales30d") {
+            productSalesStatsService.statsByOsn(osns)
+        } else {
+            emptyMap()
+        }
+        val keyOf: (ProductEntity) -> Double? = when (field) {
+            "marketPrice" -> { p -> p.marketPrice.toDouble() }
+            "salePrice" -> { p -> p.salePrice.toDouble() }
+            "costPrice" -> { p -> skuPrices[p.osn].orEmpty().mapNotNull { it.costPrice }.minOrNull()?.toDouble() }
+            "floorPrice" -> { p -> skuPrices[p.osn].orEmpty().mapNotNull { it.floorPrice }.minOrNull()?.toDouble() }
+            "stock" -> { p -> skuPrices[p.osn].orEmpty().sumOf { it.stock }.toDouble() }
+            "sales7d" -> { p -> sales[p.osn]?.quantity7d?.toDouble() }
+            "sales30d" -> { p -> sales[p.osn]?.quantity30d?.toDouble() }
+            "createTime" -> { p -> p.createTime?.atZone(java.time.ZoneId.systemDefault())?.toEpochSecond()?.toDouble() }
+            else -> { p -> p.updateTime?.atZone(java.time.ZoneId.systemDefault())?.toEpochSecond()?.toDouble() }
+        }
+        val dir = if (asc) 1 else -1
+        return items.sortedWith { a, b ->
+            val ka = keyOf(a)
+            val kb = keyOf(b)
+            val c = when {
+                ka == null && kb == null -> 0
+                ka == null -> 1
+                kb == null -> -1
+                else -> ka.compareTo(kb) * dir
+            }
+            if (c != 0) c else (b.id ?: 0).compareTo(a.id ?: 0)
+        }
     }
 
     /**
@@ -434,6 +624,8 @@ class ProductService(
         if (products.isEmpty()) return 0
 
         val osns = products.map { it.osn }.filter { it.isNotBlank() }.distinct()
+        // 设置了独占/保留的款不允许删除
+        productLockService.assertDeletable(osns)
         if (osns.isNotEmpty()) {
             val imageKeys = productImageMapper.selectList(
                 QueryWrapper<ProductImageEntity>().`in`("osn", osns)
@@ -461,12 +653,19 @@ class ProductService(
         status: Int?,
         ids: List<Long>? = null,
         aikucunUploaded: Boolean? = null,
-        tags: List<String>? = null
+        tags: List<String>? = null,
+        salesTier: List<String>? = null,
+        exclusivePlatform: List<String>? = null,
+        reservedPlatform: List<String>? = null,
+        osnRestrict: List<String>? = null,
+        offlineStyle: Boolean? = null,
+        offlinePrefixes: List<String>? = null
     ): QueryWrapper<ProductEntity> {
         val wrapper = QueryWrapper<ProductEntity>()
         if (!ids.isNullOrEmpty()) {
             wrapper.`in`("id", ids)
         } else {
+            if (!osnRestrict.isNullOrEmpty()) wrapper.`in`("osn", osnRestrict)
             val osnKeywords = normalizeFilterValues(osn)
             val msnKeywords = normalizeFilterValues(msn)
             val categories = normalizeFilterValues(category)
@@ -513,9 +712,20 @@ class ProductService(
                 wrapper.apply(if (aikucunUploaded) exists else "NOT $exists")
             }
 
+            // 销售分层：1-5 为销量分层，0 表示尚未计算，其余按附加分层标签匹配；多选取并集
+            applySalesTierFilter(wrapper, salesTier)
+            // 平台独占 / 平台保留：按平台名匹配，NONE 表示未设置
+            applyLockFilter(wrapper, "product_exclusive", exclusivePlatform)
+            applyLockFilter(wrapper, "product_reserved", reservedPlatform)
+
+            // 线下款：货号前缀命中「主仓（线下款）」分仓规则（线上款取反）
+            if (offlineStyle != null && !offlinePrefixes.isNullOrEmpty()) {
+                val expr = offlinePrefixes.indices.joinToString(" OR ") { "msn LIKE CONCAT({$it}, '%')" }
+                wrapper.apply(if (offlineStyle) "($expr)" else "NOT ($expr)", *offlinePrefixes.toTypedArray())
+            }
+
             // 款号支持多值，逐项模糊匹配
-            if (osnKeywords.isNotEmpty()) {
-                wrapper.and { nested ->
+            if (osnKeywords.isNotEmpty()) {                wrapper.and { nested ->
                     osnKeywords.forEachIndexed { index, keyword ->
                         if (index > 0) nested.or()
                         nested.like("osn", keyword)
@@ -545,6 +755,80 @@ class ProductService(
             .filter { it.isNotEmpty() }
             .distinct()
 
+    /**
+     * 销售分层筛选。
+     *
+     * 取值约定：`1`-`5` 为销量分层（爆款/畅销款/平销款/动销款/滞销款），
+     * `0` 表示尚未计算分层，其余值按附加分层标签（过季下架款 / 非应季爆款 / 应季款）匹配。
+     * 多选取并集：命中任一条件即返回。
+     */
+    private fun applySalesTierFilter(wrapper: QueryWrapper<ProductEntity>, values: List<String>?) {
+        val items = normalizeFilterValues(values)
+        if (items.isEmpty()) return
+
+        val levels = items.mapNotNull { it.toIntOrNull() }.filter { it in 0..5 }
+        val tagNames = items.filter { it.toIntOrNull() == null }
+        val params = mutableListOf<Any>()
+        val orParts = mutableListOf<String>()
+
+        val matched = mutableListOf<String>()
+        val tierLevels = levels.filter { it > 0 }
+        if (tierLevels.isNotEmpty()) {
+            // 已在 0..5 内校验，直接拼接不存在注入风险
+            matched += "t.tier IN (${tierLevels.joinToString(",")})"
+        }
+        tagNames.forEach { tag ->
+            matched += "t.tags LIKE {${params.size}}"
+            params += "%\"$tag\"%"
+        }
+        if (matched.isNotEmpty()) {
+            orParts += "EXISTS (SELECT 1 FROM product_sales_tier t " +
+                "WHERE t.osn = product.osn COLLATE $FILTER_COLLATION " +
+                "AND (${matched.joinToString(" OR ")}))"
+        }
+        if (levels.contains(0)) {
+            orParts += "NOT EXISTS (SELECT 1 FROM product_sales_tier t0 " +
+                "WHERE t0.osn = product.osn COLLATE $FILTER_COLLATION)"
+        }
+        if (orParts.isEmpty()) return
+        wrapper.apply("(${orParts.joinToString(" OR ")})", *params.toTypedArray())
+    }
+
+    /**
+     * 平台独占 / 平台保留筛选：按平台名匹配，特殊值 `NONE` 表示该款未设置。
+     * 多选取并集，例如同时选「天猫」和「NONE」会返回天猫独占款与无独占款。
+     */
+    private fun applyLockFilter(
+        wrapper: QueryWrapper<ProductEntity>,
+        table: String,
+        values: List<String>?
+    ) {
+        val items = normalizeFilterValues(values)
+        if (items.isEmpty()) return
+
+        val platforms = items.filter { !it.equals(FILTER_NONE, ignoreCase = true) }
+        val includeNone = items.any { it.equals(FILTER_NONE, ignoreCase = true) }
+        val params = mutableListOf<Any>()
+        val orParts = mutableListOf<String>()
+
+        if (platforms.isNotEmpty()) {
+            val placeholders = platforms.map { platform ->
+                val index = params.size
+                params += platform
+                "{$index}"
+            }
+            orParts += "EXISTS (SELECT 1 FROM $table e " +
+                "WHERE e.osn = product.osn COLLATE $FILTER_COLLATION " +
+                "AND e.platform IN (${placeholders.joinToString(",")}))"
+        }
+        if (includeNone) {
+            orParts += "NOT EXISTS (SELECT 1 FROM $table e0 " +
+                "WHERE e0.osn = product.osn COLLATE $FILTER_COLLATION)"
+        }
+        if (orParts.isEmpty()) return
+        wrapper.apply("(${orParts.joinToString(" OR ")})", *params.toTypedArray())
+    }
+
     private fun buildDetail(product: ProductEntity): ProductDetailVO {
         // 季节始终按款号推导展示
         product.seasons = resolveSeason(product.osn)
@@ -573,7 +857,7 @@ class ProductService(
  * 款号推导季节：第 2 位为年份、第 3 位为季节（1 春、2 夏、3 秋、4 冬）；
  * XA 开头的款号多一位前缀，年份/季节顺延到第 3、4 位，输出如「2026冬」。
  */
-private fun resolveSeason(osn: String): String {
+internal fun resolveSeason(osn: String): String {
     val code = osn.trim().uppercase()
     val offset = if (code.startsWith("XA")) 2 else 1
     val yearDigit = code.getOrNull(offset)?.digitToIntOrNull() ?: return ""
@@ -594,6 +878,27 @@ private fun resolveSeason(osn: String): String {
 /** 列表缩略图按 2 倍显示尺寸（95×120）生成 */
 private const val LIST_THUMB_WIDTH = 190
 private const val LIST_THUMB_HEIGHT = 240
+
+/**
+ * 分层/独占/保留子查询与 product.osn 比较时显式指定排序规则：
+ * product 表是 utf8mb4_general_ci，这几张新表是 utf8mb4_0900_ai_ci，不统一会报 Illegal mix of collations。
+ */
+private const val FILTER_COLLATION = "utf8mb4_0900_ai_ci"
+
+/** 平台独占/保留筛选中表示「未设置」的特殊值 */
+private const val FILTER_NONE = "NONE"
+
+/** 列表可排序的数字维度（白名单，前端表头 prop 与之一致） */
+private val SORTABLE_FIELDS = setOf(
+    "marketPrice", "salePrice", "costPrice", "floorPrice", "stock",
+    "sales7d", "sales30d", "createTime", "updateTime"
+)
+
+/** 季节排序权重：同年内按春 → 冬 */
+private val SEASON_ORDER = mapOf("春" to 1, "夏" to 2, "秋" to 3, "冬" to 4)
+
+/** 分仓配置中代表线下款的仓名 */
+private const val OFFLINE_WAREHOUSE = "主仓（线下款）"
 
 /** 列表封面图：原图地址 + 缩略图地址 */
 private data class CoverImage(

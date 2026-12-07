@@ -3,6 +3,7 @@ package com.soofashion.mpts.module.order.service
 import com.soofashion.mpts.common.mq.AsyncImportRunner
 import com.soofashion.mpts.common.mq.AsyncImportTypes
 import com.soofashion.mpts.module.order.entity.JstOrderEntity
+import com.soofashion.mpts.module.product.support.TempFileMultipartFile
 import org.apache.poi.openxml4j.opc.OPCPackage
 import org.apache.poi.ss.usermodel.DataFormatter
 import org.apache.poi.xssf.eventusermodel.XSSFReader
@@ -147,11 +148,16 @@ class JstOrderImportService(
             // OPCPackage.open(InputStream) 会把每个 zip entry 读进内存来确定大小，
             // 这个 sheet1.xml 解压后约 935MB，会直接撑爆 512MB 数组上限。
             // 落临时文件后用 OPCPackage.open(File) 走 ZipFile 随机读，内存占用才是流式的。
-            val tempFile = Files.createTempFile("jst-order-", ".xlsx")
-            try {
+            val tempFile = if (file is TempFileMultipartFile) {
+                file.path
+            } else {
+                val created = Files.createTempFile("jst-order-", ".xlsx")
                 file.inputStream.use { input ->
-                    Files.newOutputStream(tempFile).use { output -> input.copyTo(output) }
+                    Files.newOutputStream(created).use { output -> input.copyTo(output) }
                 }
+                created
+            }
+            try {
                 OPCPackage.open(tempFile.toFile()).use { pkg ->
                     val reader = XSSFReader(pkg)
                     val factory = SAXParserFactory.newInstance().apply { isNamespaceAware = true }

@@ -191,13 +191,8 @@ class StockoutForecastService(
             .filter { it in MAIN_VIP_SET }
             .distinct()
         val names = if (configured.isEmpty()) MAIN_VIP_WAREHOUSES else MAIN_VIP_WAREHOUSES.filter { it in configured }
-        val options = mutableListOf(
-            WarehouseOption(
-                ALL,
-                if (names.size > 1) "全部（${names.joinToString("+")}）" else names.first(),
-                "VIP"
-            )
-        )
+        // 不再提供「全部（主仓+主仓（线下款））」合并项，默认按主仓单仓查看
+        val options = mutableListOf<WarehouseOption>()
         names.forEach { name ->
             options += WarehouseOption(
                 code = VIP_PREFIX + name,

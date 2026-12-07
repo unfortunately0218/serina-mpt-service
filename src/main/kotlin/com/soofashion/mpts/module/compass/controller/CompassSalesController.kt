@@ -11,7 +11,7 @@ import com.soofashion.mpts.module.compass.service.CompassMonitorService
 import com.soofashion.mpts.module.compass.service.CompassSalesImportService
 import com.soofashion.mpts.module.compass.service.CompassSalesQueryService
 import com.soofashion.mpts.module.inventory.service.StockAvailabilityService
-import com.soofashion.mpts.module.product.support.InMemoryMultipartFile
+import com.soofashion.mpts.module.product.support.TempFileMultipartFile
 import com.soofashion.mpts.module.storage.service.FileStorageService
 import org.springframework.security.core.context.SecurityContextHolder
 import org.springframework.web.bind.annotation.*
@@ -43,18 +43,21 @@ class CompassSalesController(
     @PostMapping("/import/key")
     fun importByKey(@RequestParam("key") key: String): ResponseResult<CompassImportResult> {
         return try {
-            val bytes = fileStorageService.open(key).use { it.readAllBytes() }
-            val file = InMemoryMultipartFile(bytes, InMemoryMultipartFile.fileNameOf(key))
-            val result = importService.importExcel(file, currentUsername())
-            if (result.success) {
-                stockAvailabilityService.invalidate()
-                try {
-                    monitorService.recalculateActiveBatches()
-                } catch (_: Exception) {
-                    // 监控重算失败不影响导入结果
+            // 落临时文件后解析，避免整份文件读进堆
+            val fileName = TempFileMultipartFile.fileNameOf(key)
+            val suffix = "." + key.substringAfterLast('.', "tmp").take(8)
+            TempFileMultipartFile.of(fileStorageService.open(key), fileName, suffix).use { file ->
+                val result = importService.importExcel(file, currentUsername())
+                if (result.success) {
+                    stockAvailabilityService.invalidate()
+                    try {
+                        monitorService.recalculateActiveBatches()
+                    } catch (_: Exception) {
+                        // 监控重算失败不影响导入结果
+                    }
                 }
+                ResponseResult.success(result)
             }
-            ResponseResult.success(result)
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "罗盘销售明细导入失败")
         }

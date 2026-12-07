@@ -151,12 +151,21 @@ class ProductController(
         @RequestParam(required = false) supplierCode: List<String>? = null,
         @RequestParam(required = false) status: Int? = null,
         @RequestParam(required = false) aikucunUploaded: Boolean? = null,
-        @RequestParam(required = false) tags: List<String>? = null
+        @RequestParam(required = false) tags: List<String>? = null,
+        @RequestParam(required = false) salesTier: List<String>? = null,
+        @RequestParam(required = false) exclusivePlatform: List<String>? = null,
+        @RequestParam(required = false) reservedPlatform: List<String>? = null,
+        @RequestParam(required = false) seasons: List<String>? = null,
+        @RequestParam(required = false) offlineStyle: Boolean? = null,
+        @RequestParam(required = false) sortField: String? = null,
+        @RequestParam(required = false) sortOrder: String? = null
     ): ResponseResult<Page<ProductListVO>> {
         return try {
             val page = productService.page(
                 pageNum, pageSize, name, osn, msn, category, brandSn, supplier, supplierCode,
-                status, aikucunUploaded, tags
+                status, aikucunUploaded, tags,
+                salesTier = salesTier, exclusivePlatform = exclusivePlatform, reservedPlatform = reservedPlatform,
+                seasons = seasons, offlineStyle = offlineStyle, sortField = sortField, sortOrder = sortOrder
             )
             // 含税成本 / 唯品会底价属敏感字段：按「查看成本」「查看底价」权限分别下发
             val showCost = can("product:list:cost-view")
@@ -219,6 +228,19 @@ class ProductController(
             ResponseResult.success(productService.listCategories())
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "查询品类失败")
+        }
+    }
+
+    /**
+     * 商品季节选项（商品列表筛选下拉，按款号推导）
+     */
+    @RequiresPermission("product:list:view", "product:list:create", "product:list:edit")
+    @GetMapping("/seasons")
+    fun seasons(): ResponseResult<List<String>> {
+        return try {
+            ResponseResult.success(productService.listSeasons())
+        } catch (e: Exception) {
+            ResponseResult.error(e.message ?: "查询季节失败")
         }
     }
 
@@ -294,7 +316,7 @@ class ProductController(
         val stream = productExportTaskService.openFile(task)
             ?: return ResponseEntity.status(HttpStatus.CONFLICT).build()
 
-        val contentType = if (task.taskType == "EXCEL") {
+        val contentType = if (task.taskType == "EXCEL" || task.taskType == "OFFERING") {
             ProductExportTaskService.EXCEL_CONTENT_TYPE
         } else {
             ProductExportTaskService.ZIP_CONTENT_TYPE

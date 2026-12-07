@@ -36,7 +36,10 @@ class AsyncImportSubmitService(
         val safe = original.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").takeLast(80)
         val key = "import-task/$taskType/${LocalDateTime.now().format(stampFmt)}-" +
             "${UUID.randomUUID().toString().take(8)}-$safe"
-        fileStorageService.store(key, file.bytes, file.contentType)
+        // 流式写入，避免大文件（如 95MB 聚水潭导出）在 HTTP 线程整份进堆
+        file.inputStream.use { input ->
+            fileStorageService.store(key, input, file.size, file.contentType)
+        }
         return key
     }
 

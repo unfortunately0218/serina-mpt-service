@@ -19,6 +19,7 @@ import com.soofashion.mpts.module.product.entity.ProductEntity
 import com.soofashion.mpts.module.product.entity.ProductImageEntity
 import com.soofashion.mpts.module.product.entity.ProductSkuEntity
 import com.soofashion.mpts.module.product.service.ProductImageService
+import com.soofashion.mpts.module.product.service.ProductLockService
 import com.soofashion.mpts.module.product.service.ProductService
 import com.soofashion.mpts.module.product.service.ProductSkuService
 import com.soofashion.mpts.module.storage.service.FileStorageService
@@ -45,6 +46,7 @@ class AikucunProductPushService(
     private val client: AikucunClient,
     private val publishRecordMapper: AikucunPublishRecordMapper,
     private val forbiddenWordService: AikucunForbiddenWordService,
+    private val productLockService: ProductLockService,
     private val objectMapper: ObjectMapper,
     private val fileStorageService: FileStorageService
 ) {
@@ -55,6 +57,10 @@ class AikucunProductPushService(
     /** 预检查：只做本地装配与校验，不上传/不提交 */
     fun preflight(productId: Long, overrides: PushOverrides?, operator: String): PublishResult {
         checkConfigured()
+        val product = productService.getById(productId)
+            ?: throw AikucunBizException("商品不存在: $productId")
+        // 独占款且独占平台不是爱库存时，禁止上传
+        productLockService.aikucunBlockReason(product.osn)?.let { throw AikucunBizException(it) }
         val a = assemble(productId, overrides, operator, upload = false)
         return a.toResult(
             success = a.errors.isEmpty(),
@@ -69,6 +75,7 @@ class AikucunProductPushService(
         checkConfigured()
         val product = productService.getById(productId)
             ?: throw AikucunBizException("商品不存在: $productId")
+        productLockService.aikucunBlockReason(product.osn)?.let { throw AikucunBizException(it) }
         val images = planUploadImages(product, overrides)
         return UploadPlanResult(images, forbiddenWordService.check(product, overrides, images))
     }
@@ -78,6 +85,7 @@ class AikucunProductPushService(
         checkConfigured()
         val product = productService.getById(productId)
             ?: throw AikucunBizException("商品不存在: $productId")
+        productLockService.aikucunBlockReason(product.osn)?.let { throw AikucunBizException(it) }
         val planned = planUploadImages(product, overrides)
         val forbiddenCheck = forbiddenWordService.check(product, overrides, planned)
         if (!forbiddenCheck.passed) {

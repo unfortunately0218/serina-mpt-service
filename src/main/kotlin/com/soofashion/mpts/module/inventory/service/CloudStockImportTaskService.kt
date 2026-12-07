@@ -10,7 +10,7 @@ import com.soofashion.mpts.module.inventory.dto.ImportTaskView
 import com.soofashion.mpts.module.product.dao.ImportTaskMapper
 import com.soofashion.mpts.module.product.entity.ImportTaskEntity
 import com.soofashion.mpts.module.product.support.ImportProgressRegistry
-import com.soofashion.mpts.module.product.support.InMemoryMultipartFile
+import com.soofashion.mpts.module.product.support.TempFileMultipartFile
 import com.soofashion.mpts.module.storage.service.FileStorageService
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Qualifier
@@ -74,30 +74,30 @@ class CloudStockImportTaskService(
         updateStatus(taskId, "PROCESSING")
         try {
             progressRegistry.update(taskId, 2, "正在读取文件…")
-            val bytes = fileStorageService.open(task.storageKey).use { it.readAllBytes() }
-            val file = InMemoryMultipartFile(
-                bytes,
-                task.fileName.ifBlank { InMemoryMultipartFile.fileNameOf(task.storageKey) }
-            )
-            val result: CloudStockImportResult = cloudStockImportService.importExcel(file, operator) { percent, message ->
-                progressRegistry.update(taskId, percent, message)
+            // 大文件落临时文件，解析侧按需读流，避免整份进堆
+            val fileName = task.fileName.ifBlank { TempFileMultipartFile.fileNameOf(task.storageKey) }
+            val suffix = "." + task.storageKey.substringAfterLast('.', "tmp").take(8)
+            TempFileMultipartFile.of(fileStorageService.open(task.storageKey), fileName, suffix).use { file ->
+                val result: CloudStockImportResult = cloudStockImportService.importExcel(file, operator) { percent, message ->
+                    progressRegistry.update(taskId, percent, message)
+                }
+                if (result.success) {
+                    stockAvailabilityService.invalidate()
+                    stockoutForecastCache.invalidate()
+                }
+                val json = objectMapper.writeValueAsString(result)
+                importTaskMapper.update(
+                    null,
+                    UpdateWrapper<ImportTaskEntity>().eq("id", taskId)
+                        .set("status", "COMPLETED")
+                        .set("result_json", json)
+                )
+                progressRegistry.update(
+                    taskId,
+                    100,
+                    if (result.success) "导入完成" else "校验未通过，未写入"
+                )
             }
-            if (result.success) {
-                stockAvailabilityService.invalidate()
-                stockoutForecastCache.invalidate()
-            }
-            val json = objectMapper.writeValueAsString(result)
-            importTaskMapper.update(
-                null,
-                UpdateWrapper<ImportTaskEntity>().eq("id", taskId)
-                    .set("status", "COMPLETED")
-                    .set("result_json", json)
-            )
-            progressRegistry.update(
-                taskId,
-                100,
-                if (result.success) "导入完成" else "校验未通过，未写入"
-            )
         } catch (e: Exception) {
             log.error("云仓库存导入任务 {} 执行失败", taskId, e)
             importTaskMapper.update(

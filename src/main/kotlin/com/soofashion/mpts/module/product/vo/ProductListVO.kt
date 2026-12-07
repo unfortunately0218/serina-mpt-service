@@ -38,6 +38,15 @@ data class ProductListVO(
     /** 近 7/30 天销量（按平台拆分） */
     val sales: ProductSalesVO = ProductSalesVO(),
 
+    /** 销售分层（销量分层 + 季节/状态附加分层；未计算时为 null） */
+    val salesTier: ProductSalesTierVO? = null,
+
+    /** 独占标签（一个款至多一个） */
+    val exclusive: ProductLockTagVO? = null,
+
+    /** 保留标签（一个款可多个，不同用户各一个） */
+    val reserved: List<ProductLockTagVO> = emptyList(),
+
     /** 款内各货号的含税成本 / 唯品会底价（货号维度，前端聚合展示；无权限时清空） */
     var msnPrices: List<ProductMsnPriceVO> = emptyList(),
 
@@ -45,7 +54,10 @@ data class ProductListVO(
     var skuPrices: List<ProductSkuPriceVO> = emptyList(),
 
     /** 整款可用库存：云仓 + 箱及仓位（主仓、进货仓），按 SKU 条码汇总 */
-    var availableStock: Int = 0
+    var availableStock: Int = 0,
+
+    /** 是否线下款：货号前缀命中「主仓（线下款）」分仓规则 */
+    var offlineStyle: Boolean = false
 ) : Serializable
 
 /**

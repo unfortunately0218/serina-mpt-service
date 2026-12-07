@@ -9,8 +9,16 @@ import java.util.*
 
 @Component
 class JwtUtil(private val sysConfigService: SysConfigService) {
-    // 访问令牌有效期仅1分钟
-    val accessTokenExpire = 60 * 1000L
+    /**
+     * 访问令牌有效期。
+     *
+     * 原先固定 1 分钟：监控台每 5 秒轮询，令牌一到期接口就先返回 401 再靠 refresh 换新，
+     * 跨端口/跨域访问时 refresh cookie 传不过去，表现为"已登录却周期性 401"。
+     * 改为可配置，默认 30 分钟，仍保留 refresh 机制兜底。
+     */
+    val accessTokenExpire: Long
+        get() = sysConfigService.getLong("jwt.access.expire.ms", DEFAULT_ACCESS_EXPIRE_MS)
+            .takeIf { it > 0 } ?: DEFAULT_ACCESS_EXPIRE_MS
 
     /**
      * 获取JWT签名密钥
@@ -102,5 +110,10 @@ class JwtUtil(private val sysConfigService: SysConfigService) {
         val decodedJwt = verifyToken(token)
         // expiresAt.time 已是绝对时间戳，直接返回（用于计算 cookie 剩余有效期）
         return decodedJwt.expiresAt.time
+    }
+
+    companion object {
+        /** 访问令牌默认有效期：30 分钟（sys_config `jwt.access.expire.ms` 可覆盖） */
+        const val DEFAULT_ACCESS_EXPIRE_MS = 30 * 60 * 1000L
     }
 }

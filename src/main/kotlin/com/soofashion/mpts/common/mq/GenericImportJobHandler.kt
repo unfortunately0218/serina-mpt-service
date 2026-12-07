@@ -3,7 +3,7 @@ package com.soofashion.mpts.common.mq
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper
 import com.soofashion.mpts.module.product.dao.ImportTaskMapper
 import com.soofashion.mpts.module.product.entity.ImportTaskEntity
-import com.soofashion.mpts.module.product.support.InMemoryMultipartFile
+import com.soofashion.mpts.module.product.support.TempFileMultipartFile
 import com.soofashion.mpts.module.storage.service.FileStorageService
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Qualifier
@@ -49,11 +49,12 @@ class GenericImportJobHandler(
         val task = importTaskMapper.selectById(taskId) ?: return
         val started = System.currentTimeMillis()
         updateStatus(taskId, "PROCESSING")
+        var files: Map<String, MultipartFile> = emptyMap()
         try {
             val runner = runnerMap[task.taskType]
                 ?: error("没有匹配的导入执行器：${task.taskType}")
             val payload = parsePayload(task)
-            val files = loadFiles(payload.files)
+            files = loadFiles(payload.files)
 
             val result = runner.run(files, payload.operator, payload.extra)
             val json = objectMapper.writeValueAsString(result)
@@ -76,6 +77,8 @@ class GenericImportJobHandler(
                     .set("status", "FAILED")
                     .set("error_message", (e.message ?: "未知错误").take(500))
             )
+        } finally {
+            files.values.forEach { file -> (file as? AutoCloseable)?.let { runCatching { it.close() } } }
         }
     }
 
@@ -105,10 +108,15 @@ class GenericImportJobHandler(
         return Payload(operator, files, extra)
     }
 
+    /**
+     * 存储对象落临时文件后再交给执行器，避免整份文件读进堆。
+     * 临时文件由 [execute] 的 finally 统一清理。
+     */
     private fun loadFiles(keys: Map<String, String>): Map<String, MultipartFile> =
         keys.mapValues { (_, key) ->
-            val bytes = fileStorageService.open(key).use { it.readAllBytes() }
-            InMemoryMultipartFile(bytes, InMemoryMultipartFile.fileNameOf(key))
+            val name = TempFileMultipartFile.fileNameOf(key)
+            val suffix = "." + key.substringAfterLast('.', "tmp").take(8)
+            TempFileMultipartFile.of(fileStorageService.open(key), name, suffix)
         }
 
     private fun updateStatus(taskId: Long, status: String) {

@@ -86,12 +86,45 @@ class ProductExportTaskService(
                 brandSn = request.brandSn,
                 supplier = request.supplier,
                 supplierCode = request.supplierCode,
-                status = request.status
+                status = request.status,
+                salesTier = request.salesTier,
+                exclusivePlatform = request.exclusivePlatform,
+                reservedPlatform = request.reservedPlatform,
+                seasons = request.seasons
             )
             if (products.isEmpty()) throw IllegalArgumentException("当前条件下没有可导出的商品")
             report(taskId, 10, "共 ${products.size} 个商品，正在生成文件…")
 
-            if (task.taskType == "EXCEL") {
+            if (task.taskType == "OFFERING") {
+                val rows = productService.listForOffering(
+                    ids = request.ids?.filter { it > 0 }?.distinct()?.takeIf { it.isNotEmpty() },
+                    name = request.name,
+                    osn = request.osn,
+                    msn = request.msn,
+                    category = request.category,
+                    brandSn = request.brandSn,
+                    supplier = request.supplier,
+                    supplierCode = request.supplierCode,
+                    status = request.status,
+                    salesTier = request.salesTier,
+                    exclusivePlatform = request.exclusivePlatform,
+                    reservedPlatform = request.reservedPlatform,
+                    seasons = request.seasons,
+                    offlineStyle = request.offlineStyle
+                )
+                if (rows.isEmpty()) throw IllegalArgumentException("当前条件下没有可导出的商品")
+                report(taskId, 10, "共 ${rows.size} 个商品，正在生成货盘表…")
+                val bytes = productExportService.exportOfferingSheet(
+                    rows,
+                    OfferingFields.normalize(request.fields)
+                ) { percent, message ->
+                    report(taskId, percent, message)
+                }
+                report(taskId, 92, "正在保存文件…")
+                val key = fileStorageService.contentKeyOf(bytes, "product-offering.xlsx")
+                val stored = fileStorageService.store(key, bytes, EXCEL_CONTENT_TYPE)
+                complete(taskId, stored.key, stored.size, rows.size, 0)
+            } else if (task.taskType == "EXCEL") {
                 val bytes = productExportService.exportExcel(products) { percent, message ->
                     report(taskId, percent, message)
                 }
@@ -162,13 +195,19 @@ class ProductExportTaskService(
 
     private fun normalizeType(raw: String?): String {
         val type = raw?.trim()?.uppercase().orEmpty()
-        require(type == "EXCEL" || type == "IMAGES") { "不支持的导出类型：${raw ?: ""}" }
+        require(type == "EXCEL" || type == "IMAGES" || type == "OFFERING") {
+            "不支持的导出类型：${raw ?: ""}"
+        }
         return type
     }
 
     private fun defaultFileName(type: String): String {
         val stamp = LocalDateTime.now().format(STAMP)
-        return if (type == "EXCEL") "商品资料_$stamp.xlsx" else "商品图片_$stamp.zip"
+        return when (type) {
+            "EXCEL" -> "商品资料_$stamp.xlsx"
+            "OFFERING" -> "货盘表_$stamp.xlsx"
+            else -> "商品图片_$stamp.zip"
+        }
     }
 
     companion object {

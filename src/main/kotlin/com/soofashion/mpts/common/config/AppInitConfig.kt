@@ -104,7 +104,8 @@ class AppInitConfig {
         "aikucun_publish_record.sql",
         "jst_order.sql",
         "ai_chat.sql",
-        "mcp_token.sql"
+        "mcp_token.sql",
+        "product_export_scheme.sql"
     )
 
     /**
