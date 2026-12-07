@@ -2,12 +2,22 @@ package com.soofashion.mpts.module.storage.service
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
+import com.soofashion.mpts.module.ai.dao.AiChatMessageMapper
+import com.soofashion.mpts.module.ai.entity.AiChatMessageEntity
 import com.soofashion.mpts.module.product.dao.ImportTaskMapper
 import com.soofashion.mpts.module.product.dao.ProductExportTaskMapper
 import com.soofashion.mpts.module.product.dao.ProductImageMapper
+import com.soofashion.mpts.module.product.dao.ProductQualificationFabricMapper
+import com.soofashion.mpts.module.product.dao.ProductQualificationLabelMapper
+import com.soofashion.mpts.module.product.dao.ProductQualificationReportMapper
 import com.soofashion.mpts.module.product.entity.ImportTaskEntity
 import com.soofashion.mpts.module.product.entity.ProductExportTaskEntity
 import com.soofashion.mpts.module.product.entity.ProductImageEntity
+import com.soofashion.mpts.module.product.entity.ProductQualificationFabricEntity
+import com.soofashion.mpts.module.product.entity.ProductQualificationLabelEntity
+import com.soofashion.mpts.module.product.entity.ProductQualificationReportEntity
 import com.soofashion.mpts.module.storage.dao.FileStorageRecordMapper
 import com.soofashion.mpts.module.storage.dto.MigrationProviderStat
 import com.soofashion.mpts.module.storage.dto.StorageMigrationPreview
@@ -51,6 +61,11 @@ class StorageMigrationService(
     private val importTaskMapper: ImportTaskMapper,
     private val exportTaskMapper: ProductExportTaskMapper,
     private val sysUserMapper: SysUserMapper,
+    private val qualificationReportMapper: ProductQualificationReportMapper,
+    private val qualificationLabelMapper: ProductQualificationLabelMapper,
+    private val qualificationFabricMapper: ProductQualificationFabricMapper,
+    private val aiChatMessageMapper: AiChatMessageMapper,
+    private val objectMapper: ObjectMapper,
     private val sysConfigService: SysConfigService,
     @Qualifier("importTaskExecutor") private val taskExecutor: Executor
 ) {
@@ -61,7 +76,17 @@ class StorageMigrationService(
     private val latestJobId = AtomicReference<String?>(null)
     private val runningJobId = AtomicReference<String?>(null)
 
-    private enum class RefTable { PRODUCT_IMAGE, USER_AVATAR, IMPORT_TASK, EXPORT_TASK }
+    private enum class RefTable {
+        PRODUCT_IMAGE,
+        USER_AVATAR,
+        IMPORT_TASK,
+        EXPORT_TASK,
+        QUALIFICATION_REPORT,
+        QUALIFICATION_LABEL,
+        QUALIFICATION_FABRIC,
+        SITE_LOGO,
+        AI_ATTACHMENT
+    }
 
     private data class BusinessRef(
         val table: RefTable,
@@ -92,6 +117,9 @@ class StorageMigrationService(
         val contentType: String?,
         val refs: List<BusinessRef>
     )
+
+    /** 源文件在各候选存储中都不存在：跳过而不是计为失败 */
+    private class MissingSourceException(message: String) : IllegalStateException(message)
 
     private class Job(
         val id: String,
@@ -192,6 +220,11 @@ class StorageMigrationService(
                         migrated += result
                         job.migrated++
                     }
+                } catch (e: MissingSourceException) {
+                    // 源文件已丢失（如历史清理/换机未同步）：跳过，引用保持原样，不阻断其它文件的迁移
+                    job.skipped++
+                    addError(job, "${group.provider.code}:${group.key}：源文件不存在，已跳过")
+                    log.warn("存储迁移跳过缺失文件 {}/{}", group.provider.code, group.key)
                 } catch (e: Exception) {
                     job.failed++
                     addError(job, "${group.provider.code}:${group.key}：${e.message ?: e.javaClass.simpleName}")
@@ -200,21 +233,25 @@ class StorageMigrationService(
                 job.processed++
             }
 
-            if (migrated.isNotEmpty()) {
+            // 引用只有在文件全部上传成功、且存储配置会指向目标存储时才改：
+            // 否则引用已指向目标存储、配置却仍是旧存储，会导致 404
+            val uploadFailures = job.failed
+            val targetInEffect = job.switchProvider || job.target == fileStorageService.currentType()
+            if (migrated.isNotEmpty() && uploadFailures == 0 && targetInEffect) {
                 job.message = "正在更新数据库引用（${migrated.size} 个文件）…"
                 applyResults(job, migrated)
             }
 
-            // 全部成功才切换，避免失败文件立即不可访问
-            if (job.switchProvider && job.failed == 0 && job.target != fileStorageService.currentType()) {
+            // 全部上传成功才切换，避免失败文件立即不可访问
+            if (job.switchProvider && uploadFailures == 0 && job.target != fileStorageService.currentType()) {
                 job.message = "正在切换存储供应商…"
                 sysConfigService.setValue(FileStorageService.CFG_PROVIDER, job.target.code)
                 sysConfigService.refreshCache(FileStorageService.CFG_PROVIDER)
                 job.switched = true
             }
 
-            // 源文件仅在引用已指向新存储可访问时清理
-            if (job.deleteSource && (job.switched || job.target == fileStorageService.currentType())) {
+            // 源文件仅在引用与配置都指向新存储、且没有失败时清理
+            if (job.deleteSource && job.failed == 0 && (job.switched || job.target == fileStorageService.currentType())) {
                 job.message = "正在清理源文件…"
                 migrated.forEach { file ->
                     if (file.source != job.target || file.oldKey != file.newKey) {
@@ -227,9 +264,11 @@ class StorageMigrationService(
             job.message = buildString {
                 append("迁移完成：成功 ${job.migrated} 个文件")
                 if (job.skipped > 0) append("，跳过 ${job.skipped} 个")
-                if (job.failed > 0) append("，失败 ${job.failed} 个（已保留原存储配置）")
+                if (job.failed > 0) append("，失败 ${job.failed} 个（引用未全部更新）")
                 if (job.switched) append("，已切换至${job.target.desc}")
-                if (job.deleteSource && (job.switched || job.target == fileStorageService.currentType())) {
+                if (job.deleteSource && job.failed == 0 &&
+                    (job.switched || job.target == fileStorageService.currentType())
+                ) {
                     append("，源文件已清理")
                 }
             }
@@ -309,13 +348,13 @@ class StorageMigrationService(
             }.getOrNull()
             if (stream != null) return type to stream
         }
-        throw IllegalStateException("源文件不存在（${group.provider.desc}）")
+        throw MissingSourceException("源文件不存在（${group.provider.desc}）")
     }
 
     private fun applyResults(job: Job, migrated: List<MigratedFile>) {
         for (file in migrated) {
             try {
-                file.refs.forEach { updateRef(it, file.newKey) }
+                file.refs.forEach { updateRef(it, file.newKey, job.target) }
                 updateStorageRecord(file, job.target)
             } catch (e: Exception) {
                 job.failed++
@@ -325,7 +364,7 @@ class StorageMigrationService(
         }
     }
 
-    private fun updateRef(ref: BusinessRef, newKey: String) {
+    private fun updateRef(ref: BusinessRef, newKey: String, target: StorageType) {
         when (ref.table) {
             RefTable.PRODUCT_IMAGE -> {
                 val wrapper = UpdateWrapper<ProductImageEntity>()
@@ -349,7 +388,48 @@ class StorageMigrationService(
                 null,
                 UpdateWrapper<ProductExportTaskEntity>().eq("id", ref.id).set("storage_key", newKey)
             )
+            RefTable.QUALIFICATION_REPORT -> qualificationReportMapper.update(
+                null,
+                UpdateWrapper<ProductQualificationReportEntity>().eq("id", ref.id).set("storage_key", newKey)
+            )
+            RefTable.QUALIFICATION_LABEL -> qualificationLabelMapper.update(
+                null,
+                UpdateWrapper<ProductQualificationLabelEntity>().eq("id", ref.id).set("storage_key", newKey)
+            )
+            RefTable.QUALIFICATION_FABRIC -> qualificationFabricMapper.update(
+                null,
+                UpdateWrapper<ProductQualificationFabricEntity>().eq("id", ref.id).set("storage_key", newKey)
+            )
+            RefTable.SITE_LOGO -> {
+                sysConfigService.upsertValues(listOf(CFG_SITE_LOGO to newKey))
+                sysConfigService.refreshCache(CFG_SITE_LOGO)
+            }
+            RefTable.AI_ATTACHMENT -> updateAiAttachmentKey(ref.id, ref.raw, newKey, target)
         }
+    }
+
+    /** AI 聊天附件以 JSON 数组存在消息行里，只替换匹配的 key（及展示用 url） */
+    private fun updateAiAttachmentKey(messageId: Long, oldKey: String, newKey: String, target: StorageType) {
+        val message = aiChatMessageMapper.selectById(messageId) ?: return
+        val rawAttachments = message.attachments
+        if (rawAttachments.isNullOrBlank()) return
+        val root = runCatching { objectMapper.readTree(rawAttachments) }.getOrNull() ?: return
+        if (!root.isArray) return
+        var changed = false
+        root.forEach { node ->
+            if (node is ObjectNode && node.path("key").asText() == oldKey) {
+                node.put("key", newKey)
+                node.put("url", fileStorageService.providerOf(target).getUrl(newKey))
+                changed = true
+            }
+        }
+        if (!changed) return
+        aiChatMessageMapper.update(
+            null,
+            UpdateWrapper<AiChatMessageEntity>()
+                .eq("id", messageId)
+                .set("attachments", objectMapper.writeValueAsString(root))
+        )
     }
 
     private fun updateStorageRecord(file: MigratedFile, target: StorageType) {
@@ -434,7 +514,41 @@ class StorageMigrationService(
             val raw = task.storageKey?.trim().orEmpty()
             task.id?.let { if (raw.isNotEmpty()) refs += BusinessRef(RefTable.EXPORT_TASK, it, raw) }
         }
+        qualificationReportMapper.selectList(null).forEach { row ->
+            val raw = row.storageKey.trim()
+            row.id?.let { if (raw.isNotEmpty()) refs += BusinessRef(RefTable.QUALIFICATION_REPORT, it, raw) }
+        }
+        qualificationLabelMapper.selectList(null).forEach { row ->
+            val raw = row.storageKey.trim()
+            row.id?.let { if (raw.isNotEmpty()) refs += BusinessRef(RefTable.QUALIFICATION_LABEL, it, raw) }
+        }
+        qualificationFabricMapper.selectList(null).forEach { row ->
+            val raw = row.storageKey.trim()
+            row.id?.let { if (raw.isNotEmpty()) refs += BusinessRef(RefTable.QUALIFICATION_FABRIC, it, raw) }
+        }
+        val logo = sysConfigService.getValue(CFG_SITE_LOGO, "").trim()
+        if (logo.isNotEmpty()) refs += BusinessRef(RefTable.SITE_LOGO, SITE_LOGO_REF_ID, logo)
+        aiChatMessageMapper.selectList(
+            QueryWrapper<AiChatMessageEntity>()
+                .isNotNull("attachments")
+                .ne("attachments", "")
+        ).forEach { message ->
+            val messageId = message.id ?: return@forEach
+            parseAttachmentKeys(message.attachments).forEach { key ->
+                refs += BusinessRef(RefTable.AI_ATTACHMENT, messageId, key)
+            }
+        }
         return refs
+    }
+
+    /** 提取消息 attachments JSON 中的文件 key */
+    private fun parseAttachmentKeys(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val root = runCatching { objectMapper.readTree(raw) }.getOrNull() ?: return emptyList()
+        if (!root.isArray) return emptyList()
+        return root.mapNotNull { node ->
+            node.path("key").asText().trim().takeIf { it.isNotEmpty() }
+        }
     }
 
     private fun resolveRef(
@@ -565,6 +679,9 @@ class StorageMigrationService(
         private const val BUFFER_SIZE = 64 * 1024
         private const val ERROR_LIMIT = 200
         private const val JOB_KEEP = 12
+        private const val CFG_SITE_LOGO = "site.logo"
+        /** 站点 Logo 是单值配置，用固定占位 id 参与引用分组 */
+        private const val SITE_LOGO_REF_ID = 0L
         private val PROVIDER_ORDER = listOf(
             StorageType.LOCAL,
             StorageType.ALIYUN,

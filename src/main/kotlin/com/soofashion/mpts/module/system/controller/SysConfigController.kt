@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper
 import com.soofashion.mpts.common.annotation.OperationLog
 import com.soofashion.mpts.common.annotation.RequiresPermission
 import com.soofashion.mpts.common.vo.ResponseResult
+import com.soofashion.mpts.module.storage.service.ContentHash
 import com.soofashion.mpts.module.storage.service.FileStorageService
 import com.soofashion.mpts.module.system.dao.SysConfigMapper
 import com.soofashion.mpts.module.system.entity.SysConfigEntity
@@ -170,8 +171,17 @@ class SysConfigController(
         if (!typeOk) return ResponseResult.error("文件内容与扩展名不匹配，仅支持 png/jpg/jpeg/webp")
 
         val previousLogo = sysConfigService.getValue("site.logo")
-        val key = fileStorageService.contentKeyOf(file.bytes, "site-logo.$ext")
-        fileStorageService.store(key, file.bytes, expectedContentType)
+        val bytes = file.bytes
+        val key = fileStorageService.contentKeyOf(bytes, "site-logo.$ext")
+        val stored = fileStorageService.store(key, bytes, expectedContentType)
+        // 站点 Logo 是单值配置，补一条去重记录供迁移/秒传判断所属存储
+        fileStorageService.upsertRecord(
+            hash = ContentHash.md5(bytes),
+            fileName = "site-logo.$ext",
+            stored = stored,
+            bizType = "site-logo",
+            creator = "config"
+        )
         sysConfigService.upsertValues(listOf("site.logo" to key))
         cleanupReplacedLogo(previousLogo, listOf("site.logo" to key))
 

@@ -1,12 +1,20 @@
 package com.soofashion.mpts.module.storage.service
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper
+import com.soofashion.mpts.module.ai.dao.AiChatMessageMapper
+import com.soofashion.mpts.module.ai.entity.AiChatMessageEntity
 import com.soofashion.mpts.module.product.dao.ImportTaskMapper
 import com.soofashion.mpts.module.product.dao.ProductExportTaskMapper
 import com.soofashion.mpts.module.product.dao.ProductImageMapper
+import com.soofashion.mpts.module.product.dao.ProductQualificationFabricMapper
+import com.soofashion.mpts.module.product.dao.ProductQualificationLabelMapper
+import com.soofashion.mpts.module.product.dao.ProductQualificationReportMapper
 import com.soofashion.mpts.module.product.entity.ImportTaskEntity
 import com.soofashion.mpts.module.product.entity.ProductExportTaskEntity
 import com.soofashion.mpts.module.product.entity.ProductImageEntity
+import com.soofashion.mpts.module.product.entity.ProductQualificationFabricEntity
+import com.soofashion.mpts.module.product.entity.ProductQualificationLabelEntity
+import com.soofashion.mpts.module.product.entity.ProductQualificationReportEntity
 import com.soofashion.mpts.module.storage.dao.FileStorageRecordMapper
 import com.soofashion.mpts.module.storage.entity.FileStorageRecordEntity
 import com.soofashion.mpts.module.storage.provider.AliyunOssStorageProvider
@@ -41,6 +49,10 @@ class FileStorageService(
     private val importTaskMapper: ImportTaskMapper,
     private val exportTaskMapper: ProductExportTaskMapper,
     private val sysUserMapper: SysUserMapper,
+    private val qualificationReportMapper: ProductQualificationReportMapper,
+    private val qualificationLabelMapper: ProductQualificationLabelMapper,
+    private val qualificationFabricMapper: ProductQualificationFabricMapper,
+    private val aiChatMessageMapper: AiChatMessageMapper,
     private val sysConfigService: SysConfigService
 ) {
 
@@ -110,7 +122,16 @@ class FileStorageService(
             QueryWrapper<ImportTaskEntity>().eq("storage_key", key)
         ) > 0 || exportTaskMapper.selectCount(
             QueryWrapper<ProductExportTaskEntity>().eq("storage_key", key)
-        ) > 0
+        ) > 0 || qualificationReportMapper.selectCount(
+            QueryWrapper<ProductQualificationReportEntity>().eq("storage_key", key)
+        ) > 0 || qualificationLabelMapper.selectCount(
+            QueryWrapper<ProductQualificationLabelEntity>().eq("storage_key", key)
+        ) > 0 || qualificationFabricMapper.selectCount(
+            QueryWrapper<ProductQualificationFabricEntity>().eq("storage_key", key)
+        ) > 0 || sysConfigService.getValue(CFG_SITE_LOGO, "").trim() == key ||
+            aiChatMessageMapper.selectCount(
+                QueryWrapper<AiChatMessageEntity>().like("attachments", "%\"key\":\"$key\"%")
+            ) > 0
         if (used) return
         recordMapper.delete(QueryWrapper<FileStorageRecordEntity>().eq("storage_key", key))
         runCatching { delete(key) }
@@ -243,6 +264,7 @@ class FileStorageService(
 
     companion object {
         const val CFG_PROVIDER = "storage.provider"
+        private const val CFG_SITE_LOGO = "site.logo"
 
         /** 外链图片压缩接口（见 ProductImageThumbnailController） */
         private const val EXTERNAL_THUMB_PATH = "/uploads/thumb"

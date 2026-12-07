@@ -90,7 +90,14 @@ class AiAttachmentService(
 
         val contentType = imageType ?: docType!!
         val key = fileStorageService.contentKeyOf(bytes, "chat.$ext")
-        fileStorageService.store(key, bytes, contentType)
+        val stored = fileStorageService.store(key, bytes, contentType)
+        fileStorageService.upsertRecord(
+            hash = ContentHash.md5(bytes),
+            fileName = "chat.$ext",
+            stored = stored,
+            bizType = "ai-attachment",
+            creator = "ai"
+        )
 
         return AttachmentDTO(
             key = key,

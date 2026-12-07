@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.soofashion.mpts.common.annotation.OperationLog
 import com.soofashion.mpts.common.util.ContactUtil
 import com.soofashion.mpts.common.vo.ResponseResult
+import com.soofashion.mpts.module.storage.service.ContentHash
 import com.soofashion.mpts.module.storage.service.FileStorageService
 import com.soofashion.mpts.module.system.service.OperationLogService
 import com.soofashion.mpts.module.user.dao.SysUserMapper
@@ -136,10 +137,20 @@ class ProfileController(
                 return ResponseResult.error("文件内容与扩展名不匹配，仅支持 jpg/jpeg/png/webp")
             }
 
-            val userId = currentUserDetails().getUserId()
+            val userDetails = currentUserDetails()
+            val userId = userDetails.getUserId()
             // 头像同样按内容 MD5 寻址，云端存储按配置追加对象前缀
-            val key = fileStorageService.contentKeyOf(file.bytes, "avatar.$ext")
-            fileStorageService.store(key, file.bytes, expectedContentType)
+            val bytes = file.bytes
+            val key = fileStorageService.contentKeyOf(bytes, "avatar.$ext")
+            val stored = fileStorageService.store(key, bytes, expectedContentType)
+            // 头像行本身不记录存储位置，写一条去重记录供迁移/秒传判断所属存储
+            fileStorageService.upsertRecord(
+                hash = ContentHash.md5(bytes),
+                fileName = "avatar.$ext",
+                stored = stored,
+                bizType = "user-avatar",
+                creator = userDetails.username
+            )
 
             // 记录旧 key，更新后清理无引用的旧头像
             val old = sysUserMapper.selectById(userId)?.avatar
