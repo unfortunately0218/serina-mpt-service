@@ -273,6 +273,41 @@ interface CompassSummaryMapper {
     ): List<CompassAnalysisPriceBandRow>
 
     /**
+     * 区间按供应商汇总：读取货号级日汇总 + 货号供应商映射，
+     * 供应商维护在款号上，映射表按 product_sku 展开，避免逐行回查商品资料。
+     */
+    @Select(
+        """
+        <script>
+        SELECT COALESCE(NULLIF(TRIM(m.supplier), ''), '未设置供应商') AS name,
+               COALESCE(SUM(d.sales_qty), 0) AS sales_qty,
+               COALESCE(SUM(d.sales_amount), 0) AS sales_amount,
+               COALESCE(SUM(d.exposure_uv), 0) AS exposure_uv,
+               COALESCE(SUM(d.detail_uv), 0) AS detail_uv,
+               COALESCE(SUM(d.favorite_count), 0) AS favorite_count,
+               COALESCE(SUM(d.cart_uv), 0) AS cart_uv,
+               COALESCE(SUM(d.customer_count), 0) AS customer_count,
+               COUNT(DISTINCT CASE WHEN d.sales_qty > 0 AND d.osn != '' THEN d.osn END) AS active_styles,
+               COUNT(DISTINCT CASE WHEN d.sales_qty > 0 THEN d.msn END) AS active_msns
+        FROM compass_msn_sales_daily d
+        LEFT JOIN compass_msn_supplier m ON m.msn = d.msn
+        WHERE d.stat_date BETWEEN #{startDate} AND #{endDate}
+        <if test="warehouses != null and warehouses.size() > 0">
+          AND d.warehouse IN
+          <foreach collection="warehouses" item="w" open="(" separator="," close=")">#{w}</foreach>
+        </if>
+        GROUP BY name
+        ORDER BY SUM(d.sales_amount) DESC
+        </script>
+        """
+    )
+    fun selectSupplierDailyRows(
+        @Param("startDate") startDate: LocalDate,
+        @Param("endDate") endDate: LocalDate,
+        @Param("warehouses") warehouses: List<String>
+    ): List<CompassAnalysisCategoryRow>
+
+    /**
      * 新品批次：首日来自 compass_msn_summary，动销指标回明细表按货号聚合。
      * 明细侧依赖 idx_msn_stat_metrics 覆盖索引，只读索引不回表。
      */

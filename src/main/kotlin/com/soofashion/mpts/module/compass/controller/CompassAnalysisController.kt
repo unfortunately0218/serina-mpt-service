@@ -11,6 +11,7 @@ import com.soofashion.mpts.module.compass.dto.CompassProductAnalysisPage
 import com.soofashion.mpts.module.compass.dto.CompassProductDailyResponse
 import com.soofashion.mpts.module.compass.dto.CompassRejectAnalysisResponse
 import com.soofashion.mpts.module.compass.dto.CompassSalesOverviewResponse
+import com.soofashion.mpts.module.compass.dto.CompassSupplierAnalysisResponse
 import com.soofashion.mpts.module.compass.dto.CompassWarehouseOnlineResponse
 import com.soofashion.mpts.module.compass.dto.CompassWarehouseTimelineResponse
 import com.soofashion.mpts.module.compass.service.CompassAnalysisService
@@ -45,7 +46,8 @@ class CompassAnalysisController(
         "compass:analysis:warehouse-timeline:view",
         "compass:analysis:osn-compare:view",
         "compass:analysis:reject-return:view",
-        "compass:analysis:activity-gantt:view"
+        "compass:analysis:activity-gantt:view",
+        "compass:analysis:supplier:view"
     )
     @GetMapping("/warehouses")
     fun warehouses(): ResponseResult<List<String>> {
@@ -116,6 +118,27 @@ class CompassAnalysisController(
             )
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "加载三级分类趋势失败")
+        }
+    }
+
+    @RequiresPermission("compass:analysis:supplier:view")
+    @GetMapping("/suppliers")
+    fun suppliers(
+        @RequestParam(required = false) days: Int?,
+        @RequestParam(required = false) startDate: String?,
+        @RequestParam(required = false) endDate: String?,
+        @RequestParam(required = false) warehouses: String?,
+        @RequestParam(required = false) compare: String?
+    ): ResponseResult<CompassSupplierAnalysisResponse> {
+        return try {
+            ResponseResult.success(
+                service.suppliers(
+                    days, parseDate(startDate), parseDate(endDate),
+                    parseWarehouses(warehouses), compare
+                )
+            )
+        } catch (e: Exception) {
+            ResponseResult.error(e.message ?: "加载供应商销售分析失败")
         }
     }
 

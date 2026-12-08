@@ -42,7 +42,8 @@ class TaskQueueWorker(
         /** 最多重试次数（含首次执行） */
         private const val MAX_ATTEMPTS = 3
         private const val RETRY_DELAY_MILLIS = 30_000L
-        private const val POP_TIMEOUT_SECONDS = 5L
+        /** 阻塞出队超时必须小于 spring.data.redis.timeout（2000ms），否则空队列时会持续报命令超时 */
+        private const val POP_TIMEOUT_SECONDS = 1L
         private const val DELAY_POLL_MILLIS = 3_000L
     }
 

@@ -163,6 +163,19 @@ data class BranchStockRow(
     var stock: Long = 0
 )
 
+/** 货号-供应商归属（首页看板按供应商汇总） */
+data class MsnSupplierRow(
+    var msn: String = "",
+    var supplier: String = ""
+)
+
+/** 供应商维度库存 */
+data class SupplierStockRow(
+    val supplierName: String = "",
+    val stock: Long = 0,
+    val msnCount: Int = 0
+)
+
 /** 货号-款号归属（库存按款号汇总） */
 data class MsnOsnRow(
     var msn: String = "",
@@ -220,6 +233,8 @@ data class StockoutDashboard(
     val composition: List<BranchStockRow> = emptyList(),
     /** 唯品会前缀分仓（主仓 / 主仓（线下款））库存分布 */
     val vipBranches: List<BranchStockRow> = emptyList(),
+    /** 供应商维度库存（按商品资料供应商汇总，未维护的归入「未设置供应商」） */
+    val supplierStocks: List<SupplierStockRow> = emptyList(),
     val cloudBranches: List<BranchStockRow> = emptyList(),
     val topRisk: List<StockoutMsnRow> = emptyList()
 ) : Serializable

@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page
 import com.soofashion.mpts.module.aikucun.service.AikucunUploadStatusService
 import com.soofashion.mpts.module.compass.dao.WarehousePrefixConfigMapper
+import com.soofashion.mpts.module.compass.service.CompassSummaryService
+import com.soofashion.mpts.module.inventory.service.StockoutForecastCache
 import com.soofashion.mpts.module.product.dao.ProductImageMapper
 import com.soofashion.mpts.module.product.dao.ProductMapper
 import com.soofashion.mpts.module.product.dao.ProductSkuMapper
@@ -20,6 +22,8 @@ import com.soofashion.mpts.module.product.vo.ProductSupplierVO
 import com.soofashion.mpts.module.storage.service.FileStorageService
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.support.TransactionSynchronization
+import org.springframework.transaction.support.TransactionSynchronizationManager
 import tools.jackson.databind.ObjectMapper
 import java.text.Collator
 import java.time.LocalDateTime
@@ -47,6 +51,8 @@ class ProductService(
     private val fileStorageService: FileStorageService,
     private val productMsnPriceService: ProductMsnPriceService,
     private val warehousePrefixConfigMapper: WarehousePrefixConfigMapper,
+    private val compassSummaryService: CompassSummaryService,
+    private val stockoutForecastCache: StockoutForecastCache,
     private val objectMapper: ObjectMapper
 ) {
 
@@ -101,6 +107,7 @@ class ProductService(
             creator = "system"
         )
         productMapper.insert(entity)
+        if (entity.supplier.isNotBlank()) refreshSupplierCaches()
         return entity.id ?: throw IllegalStateException("商品ID生成失败")
     }
 
@@ -160,7 +167,26 @@ class ProductService(
             leadTimeDays = request.leadTimeDays ?: exist.leadTimeDays,
             replenishMoq = request.replenishMoq ?: exist.replenishMoq
         )
-        return productMapper.updateById(patch) > 0
+        val updated = productMapper.updateById(patch) > 0
+        val supplierChanged = request.supplier?.let { it.trim() != exist.supplier } ?: false
+        if (updated && supplierChanged) refreshSupplierCaches()
+        return updated
+    }
+
+    /**
+     * 供应商变化后：库存看板维度缓存立即失效，货号供应商映射在事务提交后异步重建。
+     */
+    private fun refreshSupplierCaches() {
+        stockoutForecastCache.invalidate()
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(object : TransactionSynchronization {
+                override fun afterCommit() {
+                    compassSummaryService.refreshSupplierMappingAsync()
+                }
+            })
+        } else {
+            compassSummaryService.refreshSupplierMappingAsync()
+        }
     }
 
     /**

@@ -90,8 +90,34 @@ class CompassSummaryService(
                     KEY idx_wh_first (warehouse, first_date),
                     KEY idx_first (first_date)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='罗盘货号首末统计日'
+            """.trimIndent(),
+            "compass_msn_sales_daily" to """
+                CREATE TABLE IF NOT EXISTS compass_msn_sales_daily (
+                    stat_date date NOT NULL,
+                    warehouse varchar(64) NOT NULL,
+                    msn varchar(64) NOT NULL,
+                    osn varchar(64) NOT NULL,
+                    sales_qty bigint NOT NULL DEFAULT 0,
+                    sales_amount decimal(20,2) NOT NULL DEFAULT 0,
+                    exposure_uv bigint NOT NULL DEFAULT 0,
+                    detail_uv bigint NOT NULL DEFAULT 0,
+                    favorite_count bigint NOT NULL DEFAULT 0,
+                    cart_uv bigint NOT NULL DEFAULT 0,
+                    customer_count bigint NOT NULL DEFAULT 0,
+                    PRIMARY KEY (stat_date, warehouse, msn, osn),
+                    KEY idx_wh_date (warehouse, stat_date)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='罗盘日×仓×货号汇总'
             """.trimIndent()
         )
+
+        /** 货号 → 供应商映射（供应商维护在款号上，经 product_sku 展开到货号） */
+        private val MSN_SUPPLIER_DDL = """
+            CREATE TABLE IF NOT EXISTS compass_msn_supplier (
+                msn varchar(64) NOT NULL,
+                supplier varchar(128) DEFAULT NULL,
+                PRIMARY KEY (msn)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='货号供应商映射'
+        """.trimIndent()
 
         /** 首次上架时间来自导入，不参与汇总重建（不是影子表） */
         private val SHELF_DDL = """
@@ -108,6 +134,12 @@ class CompassSummaryService(
 
     @Volatile
     private var ready = false
+
+    /** 货号级日汇总是否已构建完成；未完成时供应商分析回退明细查询 */
+    @Volatile
+    private var msnDailyReady = false
+
+    private val dataVersionCounter = java.util.concurrent.atomic.AtomicLong(0)
 
     private val pending = AtomicBoolean(false)
     private val building = AtomicBoolean(false)
@@ -126,6 +158,11 @@ class CompassSummaryService(
 
     fun isReady(): Boolean = ready
 
+    fun isMsnDailyReady(): Boolean = msnDailyReady
+
+    /** 汇总/映射版本号：每次重建或映射刷新递增，用于让分析侧缓存失效 */
+    fun dataVersion(): Long = dataVersionCounter.get()
+
     /** 启动时建表并判断是否需要首次构建；不阻塞应用启动。 */
     fun initialize() {
         try {
@@ -137,12 +174,20 @@ class CompassSummaryService(
             val summaryDate = maxStatDate("compass_daily_summary")
             val detailDate = maxStatDate("compass_sku_sales")
             ready = summaryDate != null
+            val msnDailyDate = runCatching { maxStatDate("compass_msn_sales_daily") }.getOrNull()
+            msnDailyReady = msnDailyDate != null && (detailDate == null || !msnDailyDate.isBefore(detailDate))
+            runCatching { refreshSupplierMapping() }
+                .onFailure { log.warn("货号供应商映射刷新失败：{}", it.message) }
             if (summaryDate == null) {
                 log.info("罗盘汇总表为空，开始后台构建")
                 rebuildAsync()
             } else if (detailDate != null && summaryDate.isBefore(detailDate)) {
                 // 重建失败会保留旧快照，重启后必须按明细最新日期补建，否则分析页一直滞后
                 log.warn("罗盘汇总表落后于明细（{} < {}），开始后台重建", summaryDate, detailDate)
+                rebuildAsync()
+            } else if (!msnDailyReady) {
+                // 新增的货号级汇总表尚未构建（或落后于明细），后台补建；期间供应商分析回退明细
+                log.info("货号级汇总表待构建（{} < {}），开始后台重建", msnDailyDate, detailDate)
                 rebuildAsync()
             } else if (hasLegacyExternalWarehouse()) {
                 // 站外销售已并入唯品主仓，旧快照中的独立「唯品会站外」需要重建合并
@@ -200,17 +245,23 @@ class CompassSummaryService(
             ensureShadowTables()
             dropSwapTables()
             TABLE_DDL.keys.forEach { jdbcTemplate.execute("TRUNCATE TABLE ${it}_build") }
+            runCatching { refreshSupplierMapping() }
+                .onFailure { log.warn("货号供应商映射刷新失败：{}", it.message) }
             val args = warehouseArgs(rules).toTypedArray()
             jdbcTemplate.update(buildDailySql(rules), *args)
             jdbcTemplate.update(buildPriceBandSql(rules), *args)
             jdbcTemplate.update(buildActiveSql(rules), *args)
             jdbcTemplate.update(buildMsnSql(rules), *args)
+            jdbcTemplate.update(buildMsnDailySql(rules), *args)
             swapTables()
+            dataVersionCounter.incrementAndGet()
             ready = true
+            msnDailyReady = true
             log.info("罗盘汇总表重建完成，耗时 {}ms", System.currentTimeMillis() - started)
         } catch (e: Exception) {
             log.error("罗盘汇总表重建失败，分析接口回退明细查询: {}", e.message, e)
             ready = false
+            msnDailyReady = false
             runCatching { dropSwapTables() }
             throw e
         }
@@ -219,6 +270,52 @@ class CompassSummaryService(
     private fun ensureSchema() {
         TABLE_DDL.values.forEach { jdbcTemplate.execute(it) }
         jdbcTemplate.execute(SHELF_DDL)
+        jdbcTemplate.execute(MSN_SUPPLIER_DDL)
+        jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS compass_msn_supplier_build LIKE compass_msn_supplier")
+    }
+
+    private val supplierMappingLock = Any()
+
+    /**
+     * 重建货号→供应商映射（供应商维护在款号 product.supplier 上，按 product_sku 展开到货号）。
+     * 构建影子表后原子切换，页面读取期间不会看到空表。
+     */
+    fun refreshSupplierMapping() {
+        synchronized(supplierMappingLock) {
+            jdbcTemplate.execute(MSN_SUPPLIER_DDL)
+            jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS compass_msn_supplier_build LIKE compass_msn_supplier")
+            jdbcTemplate.execute("TRUNCATE TABLE compass_msn_supplier_build")
+            jdbcTemplate.update(
+                """
+                INSERT INTO compass_msn_supplier_build (msn, supplier)
+                SELECT msn, MAX(supplier) FROM (
+                    SELECT k.msn AS msn, NULLIF(TRIM(p.supplier), '') AS supplier
+                    FROM product_sku k
+                    JOIN product p ON CONVERT(p.osn USING utf8mb4) = CONVERT(k.osn USING utf8mb4)
+                    WHERE k.msn IS NOT NULL AND k.msn != ''
+                    UNION ALL
+                    SELECT p.msn AS msn, NULLIF(TRIM(p.supplier), '') AS supplier
+                    FROM product p
+                    WHERE p.msn IS NOT NULL AND p.msn != ''
+                ) x
+                GROUP BY msn
+                """.trimIndent()
+            )
+            jdbcTemplate.execute(
+                "RENAME TABLE compass_msn_supplier TO compass_msn_supplier_swap, " +
+                    "compass_msn_supplier_build TO compass_msn_supplier, " +
+                    "compass_msn_supplier_swap TO compass_msn_supplier_build"
+            )
+            dataVersionCounter.incrementAndGet()
+        }
+    }
+
+    /** 商品资料供应商变更后异步刷新映射，避免阻塞保存接口。 */
+    fun refreshSupplierMappingAsync() {
+        executor.execute {
+            runCatching { refreshSupplierMapping() }
+                .onFailure { log.warn("货号供应商映射异步刷新失败：{}", it.message) }
+        }
     }
 
     private fun ensureShadowTables() {
@@ -398,5 +495,33 @@ class CompassSummaryService(
               AND NOT EXISTS (SELECT 1 FROM compass_sku_sales s2 WHERE s2.msn = e.msn)
         ) t
         WHERE t.rn = 1
+    """.trimIndent()
+
+    /**
+     * 货号级日汇总：供应商分析按「日 × 仓 × 货号」预聚合，
+     * 页面查询再关联货号供应商映射，避免对百万级明细做区间 GROUP BY。
+     */
+    private fun buildMsnDailySql(rules: List<WarehousePrefixRule>): String = """
+        INSERT INTO compass_msn_sales_daily_build
+        SELECT stat_date, warehouse, msn, osn,
+               SUM(sales_qty), SUM(sales_amount), SUM(exposure_uv), SUM(detail_uv),
+               SUM(favorite_count), SUM(cart_uv), SUM(customer_count)
+        FROM (
+            SELECT s.stat_date,
+                   ${warehouseCase("s.msn", rules)} AS warehouse,
+                   s.msn, COALESCE(s.osn, '') AS osn,
+                   s.sales_qty, s.sales_amount, s.exposure_uv, s.detail_uv,
+                   s.favorite_count, s.cart_uv, s.customer_count
+            FROM compass_sku_sales s
+            WHERE s.msn IS NOT NULL AND s.msn != ''
+            UNION ALL
+            SELECT e.stat_date,
+                   '$VIP_EXTERNAL_WAREHOUSE' AS warehouse,
+                   e.msn, '' AS osn,
+                   e.sales_qty, e.sales_amount, 0, 0, 0, 0, e.customer_count
+            FROM vip_external_sales_detail e
+            WHERE e.msn IS NOT NULL AND e.msn != ''
+        ) t
+        GROUP BY stat_date, warehouse, msn, osn
     """.trimIndent()
 }

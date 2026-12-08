@@ -13,9 +13,11 @@ import org.springframework.transaction.annotation.Transactional
 import org.springframework.web.multipart.MultipartFile
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ThreadLocalRandom
+import java.util.zip.ZipFile
 import kotlin.io.path.inputStream
 
 /**
@@ -65,7 +67,7 @@ class CloudStockImportService(
             val excelFiles = try {
                 extractExcelFiles(file, tempDir)
             } catch (e: Exception) {
-                return CloudStockImportResult.failure(batchNo, listOf("无法解析文件（zip/Excel）：${e.message}"))
+                return CloudStockImportResult.failure(batchNo, listOf("文件解析失败：${e.message}"))
             }
             if (excelFiles.isEmpty()) {
                 return CloudStockImportResult.failure(batchNo, listOf("压缩包内未找到 Excel 文件（.xlsx/.xls）"))
@@ -294,19 +296,48 @@ class CloudStockImportService(
 
     /**
      * 解开上传文件为临时目录下的 Excel 路径列表。
-     * zip 先整体落临时文件，再按编码回退解压（兼容 GBK 条目名）。
+     * 按文件内容（魔数）判断类型，不依赖扩展名：
+     * - ZIP：若含 xl/workbook.xml 视为单个 xlsx，否则按压缩包解出内部 Excel；
+     * - OLE2（D0 CF 11 E0）：老版 .xls；
+     * - 其它：明确报「文件为空/上传中断/不是 Excel 或 zip」。
      */
     private fun extractExcelFiles(file: MultipartFile, tempDir: Path): List<Path> {
-        val fileName = file.originalFilename?.lowercase() ?: ""
-        if (!fileName.endsWith(".zip")) {
-            val target = tempDir.resolve("upload.xlsx")
-            file.inputStream.use { input -> Files.newOutputStream(target).use { input.copyTo(it) } }
+        val uploaded = tempDir.resolve("upload.bin")
+        file.inputStream.use { input -> Files.newOutputStream(uploaded).use { input.copyTo(it) } }
+        val size = Files.size(uploaded)
+        require(size > 0) { "文件为空（0 字节），可能上传未完成，请重试" }
+
+        val head = ByteArray(8)
+        Files.newInputStream(uploaded).use { input -> input.read(head) }
+        val isZip = head[0] == 0x50.toByte() && head[1] == 0x4B.toByte()
+        val isOle2 = head[0].toInt() == 0xD0 && head[1].toInt() == 0xCF &&
+            head[2].toInt() == 0x11 && head[3].toInt() == 0xE0
+
+        if (isOle2) {
+            val target = tempDir.resolve("upload.xls")
+            Files.move(uploaded, target, StandardCopyOption.REPLACE_EXISTING)
             return listOf(target)
         }
+        if (!isZip) {
+            throw IllegalArgumentException(
+                "文件内容不是 Excel 或 zip（大小 ${size} 字节），请确认上传的是云仓导出的 .zip / .xlsx 文件"
+            )
+        }
+        if (isWorkbookZip(uploaded)) {
+            val target = tempDir.resolve("upload.xlsx")
+            Files.move(uploaded, target, StandardCopyOption.REPLACE_EXISTING)
+            return listOf(target)
+        }
+        return ZipExcelExtractor.extract(uploaded, tempDir)
+    }
 
-        val zipFile = tempDir.resolve("upload.zip")
-        file.inputStream.use { input -> Files.newOutputStream(zipFile).use { input.copyTo(it) } }
-        return ZipExcelExtractor.extract(zipFile, tempDir)
+    /** zip 内是否包含 xlsx 工作簿（xl/workbook.xml），用于区分「单个 xlsx」与「压缩包」 */
+    private fun isWorkbookZip(file: Path): Boolean {
+        return runCatching {
+            ZipFile(file.toFile()).use { zip ->
+                zip.getEntry("xl/workbook.xml") != null || zip.getEntry("xl/workbook.bin") != null
+            }
+        }.getOrDefault(false)
     }
 
     private fun deleteRecursively(dir: Path) {

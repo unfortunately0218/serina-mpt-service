@@ -4,6 +4,7 @@ import com.soofashion.mpts.module.inventory.dto.BarcodeStockRow
 import com.soofashion.mpts.module.inventory.dto.BoxStockRow
 import com.soofashion.mpts.module.inventory.dto.BranchStockRow
 import com.soofashion.mpts.module.inventory.dto.JstBarcodeSalesRow
+import com.soofashion.mpts.module.inventory.dto.MsnSupplierRow
 import com.soofashion.mpts.module.inventory.dto.MsnOsnRow
 import com.soofashion.mpts.module.inventory.dto.MsnSalesRow
 import com.soofashion.mpts.module.inventory.dto.ProductBarcodeRow
@@ -134,8 +135,16 @@ interface StockoutForecastMapper {
     )
     fun selectVipWarehouses(): List<String>
 
-    /** 商品款维度货期（天），断货预估按款判断即将断货 */
+    /** 货号维度的商品资料供应商（首页看板供应商维度，读取按款号展开后的映射表） */
     @Select(
+        """
+        SELECT msn AS msn, COALESCE(supplier, '') AS supplier
+        FROM compass_msn_supplier
+        """
+    )
+    fun selectMsnSuppliers(): List<MsnSupplierRow>
+
+    /** 商品款维度货期（天），断货预估按款判断即将断货 */    @Select(
         """
         SELECT osn, lead_time_days AS leadTimeDays
         FROM product

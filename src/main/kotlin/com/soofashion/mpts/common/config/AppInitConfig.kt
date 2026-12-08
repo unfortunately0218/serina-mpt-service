@@ -236,6 +236,9 @@ class AppInitConfig {
                     " COMMENT '单品活动结束时间' AFTER activity_start_time"
             )
 
+            // 云仓库存唯一键：历史库的 uk_barcode 会让「同条码多分仓」导入直接 Duplicate entry
+            ensureCloudStockUniqueKey(jdbcTemplate)
+
             // 新库复用了旧 Redis 时，残留的配置/密钥缓存会与新库不一致（签名、解密都会出错）
             if (freshDatabase) {
                 runCatching {
@@ -250,6 +253,41 @@ class AppInitConfig {
                 log.info("全新数据库，已清理 Redis 中的旧配置与密钥缓存")
             }
             log.info("数据库表结构初始化完成{}", if (freshDatabase) "（全新库）" else "")
+        }
+    }
+
+    /**
+     * 云仓库存唯一键修正（幂等）：
+     * 1. 删除历史唯一键 uk_barcode（同条码会在多个分仓出现，会触发 Duplicate entry）；
+     * 2. 确保 (barcode, branch_name) 联合唯一键存在；
+     * 3. 确保 barcode 普通索引存在。
+     */
+    private fun ensureCloudStockUniqueKey(jdbcTemplate: JdbcTemplate) {
+        val indexes = jdbcTemplate.queryForList(
+            "SELECT DISTINCT index_name FROM information_schema.statistics" +
+                " WHERE table_schema = DATABASE() AND table_name = 'cloud_warehouse_stock'",
+            String::class.java
+        ).map { it.lowercase() }.toSet()
+
+        if ("uk_barcode" in indexes) {
+            runCatching {
+                jdbcTemplate.execute("ALTER TABLE cloud_warehouse_stock DROP INDEX uk_barcode")
+                log.info("已移除云仓库存历史唯一键 uk_barcode")
+            }.onFailure { log.warn("移除云仓库存旧唯一键 uk_barcode 失败：{}", it.message) }
+        }
+        if ("uk_barcode_branch" !in indexes) {
+            runCatching {
+                jdbcTemplate.execute(
+                    "ALTER TABLE cloud_warehouse_stock" +
+                        " ADD UNIQUE KEY uk_barcode_branch (barcode, branch_name)"
+                )
+                log.info("已为云仓库存补充联合唯一键 uk_barcode_branch")
+            }.onFailure { log.warn("补充云仓库存联合唯一键失败（可能存在重复数据）：{}", it.message) }
+        }
+        if ("idx_barcode" !in indexes) {
+            runCatching {
+                jdbcTemplate.execute("ALTER TABLE cloud_warehouse_stock ADD KEY idx_barcode (barcode)")
+            }.onFailure { log.warn("补充云仓库存 barcode 索引失败：{}", it.message) }
         }
     }
 
@@ -1860,6 +1898,14 @@ class AppInitConfig {
                                     "compass:analysis:activity-gantt:export",
                                     type = 2
                                 )
+                            )
+                        ),
+                        MenuPermissionSeed(
+                            "供应商销售分析",
+                            "compass:analysis:supplier",
+                            "/compass/analysis/supplier",
+                            children = listOf(
+                                MenuPermissionSeed("查询分析", "compass:analysis:supplier:view", type = 2)
                             )
                         )
             )

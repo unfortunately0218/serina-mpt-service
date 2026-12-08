@@ -163,6 +163,20 @@ data class CompassCategoryAnalysisResponse(
     val categories: List<CompassCategoryAnalysisItem> = emptyList()
 )
 
+/** 供应商销售分析 */
+data class CompassSupplierAnalysisResponse(
+    val startDate: LocalDate? = null,
+    val endDate: LocalDate? = null,
+    val prevStartDate: LocalDate? = null,
+    val prevEndDate: LocalDate? = null,
+    /** 对比周期：prev / lastMonth / lastYear / none */
+    val compareMode: String = "prev",
+    val days: Int = 14,
+    val total: CompassAnalysisMetrics = CompassAnalysisMetrics(),
+    val changes: CompassAnalysisChanges = CompassAnalysisChanges(),
+    val suppliers: List<CompassCategoryAnalysisItem> = emptyList()
+)
+
 /** 单个三级分类的按日原始趋势行 */
 data class CompassCategoryTrendRow(
     val statDate: LocalDate,

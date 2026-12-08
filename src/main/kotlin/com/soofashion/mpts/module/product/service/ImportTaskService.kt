@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.soofashion.mpts.common.mq.TaskJob
 import com.soofashion.mpts.common.mq.TaskJobTypes
 import com.soofashion.mpts.common.mq.TaskQueue
+import com.soofashion.mpts.module.compass.service.CompassSummaryService
+import com.soofashion.mpts.module.inventory.service.StockoutForecastCache
 import com.soofashion.mpts.module.product.dao.ImportTaskMapper
 import com.soofashion.mpts.module.product.dto.ImportResult
 import com.soofashion.mpts.module.product.dto.ProductImportOptions
@@ -31,6 +33,8 @@ class ImportTaskService(
     private val productSizeImportService: ProductSizeImportService,
     private val productSupplierImportService: ProductSupplierImportService,
     private val productImageImportService: ProductImageImportService,
+    private val compassSummaryService: CompassSummaryService,
+    private val stockoutForecastCache: StockoutForecastCache,
     private val objectMapper: ObjectMapper,
     private val taskQueue: TaskQueue,
     @Qualifier("importTaskExecutor") private val fallbackExecutor: Executor
@@ -133,6 +137,13 @@ class ImportTaskService(
                 "SUPPLIER" -> productSupplierImportService.importExcel(file)
                 "IMAGES" -> productImageImportService.importZip(file)
                 else -> ImportResult.failure("未知任务类型：${task.taskType}")
+            }
+
+            if (result.success && (task.taskType == "SUPPLIER" || task.taskType == "EXCEL")) {
+                // 商品/供应商变化后刷新货号供应商映射，并让库存看板维度缓存立即失效
+                runCatching { compassSummaryService.refreshSupplierMapping() }
+                    .onFailure { log.warn("导入后刷新货号供应商映射失败：{}", it.message) }
+                stockoutForecastCache.invalidate()
             }
 
             val json = objectMapper.writeValueAsString(result)

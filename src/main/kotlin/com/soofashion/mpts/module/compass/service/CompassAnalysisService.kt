@@ -17,6 +17,7 @@ import com.soofashion.mpts.module.compass.dto.CompassCategoryDailyTotal
 import com.soofashion.mpts.module.compass.dto.CompassCategoryTrendRow
 import com.soofashion.mpts.module.compass.dto.CompassCategoryTrendPoint
 import com.soofashion.mpts.module.compass.dto.CompassCategoryTrendResponse
+import com.soofashion.mpts.module.compass.dto.CompassSupplierAnalysisResponse
 import com.soofashion.mpts.module.compass.dto.CompassOsnMetaRow
 import com.soofashion.mpts.module.compass.dto.CompassNewProductAnalysisResponse
 import com.soofashion.mpts.module.compass.dto.CompassNewProductCategoryItem
@@ -122,6 +123,16 @@ class CompassAnalysisService(
     }
 
     private val queryExecutor: ExecutorService = Executors.newVirtualThreadPerTaskExecutor()
+
+    /** 供应商汇总短缓存：按汇总表版本失效，避免重复查询期间反复聚合 */
+    private data class SupplierRowsCacheEntry(
+        val version: Long,
+        val cachedAt: Long,
+        val rows: List<CompassAnalysisCategoryRow>
+    )
+
+    private val supplierRowsCache = java.util.concurrent.ConcurrentHashMap<String, SupplierRowsCacheEntry>()
+    private val SUPPLIER_ROWS_TTL_MS = 10 * 60_000L
 
     @PreDestroy
     fun shutdown() {
@@ -260,6 +271,54 @@ class CompassAnalysisService(
                 categoryFuture.join(),
                 prevCategoryFuture?.join().orEmpty(),
                 onlineByName
+            )
+        )
+    }
+
+    /** 供应商销售分析：供应商 = 商品资料中该货号维护的供应商 */
+    fun suppliers(
+        days: Int?,
+        startDate: LocalDate?,
+        endDate: LocalDate?,
+        warehouses: List<String>? = null,
+        compare: String? = null
+    ): CompassSupplierAnalysisResponse {
+        val compareMode = normalizeCompare(compare)
+        val range = resolveRange(days, startDate, endDate)
+            ?: return CompassSupplierAnalysisResponse(compareMode = compareMode, days = clampDays(days))
+        val filter = resolveWarehouseFilter(warehouses)
+        val comparison = comparisonDates(range.start, range.end, compareMode)
+
+        val currentRowFuture = asyncQuery {
+            queryTotals(range.start, range.end, range.useDateIndex, filter)
+        }
+        val prevRowFuture = comparison?.let { (prevStart, prevEnd) ->
+            asyncQuery { queryTotals(prevStart, prevEnd, range.useDateIndex, filter) }
+        }
+        val supplierFuture = asyncQuery {
+            querySupplierRows(range.start, range.end, range.useDateIndex, filter)
+        }
+        val prevSupplierFuture = comparison?.let { (prevStart, prevEnd) ->
+            asyncQuery {
+                querySupplierRows(prevStart, prevEnd, range.useDateIndex, filter)
+            }
+        }
+
+        val current = toMetrics(currentRowFuture.join())
+        val previous = prevRowFuture?.join()?.let { toMetrics(it) } ?: CompassAnalysisMetrics()
+
+        return CompassSupplierAnalysisResponse(
+            startDate = range.start,
+            endDate = range.end,
+            prevStartDate = comparison?.first,
+            prevEndDate = comparison?.second,
+            compareMode = compareMode,
+            days = range.days,
+            total = current,
+            changes = if (comparison == null) CompassAnalysisChanges() else buildChanges(current, previous),
+            suppliers = buildCategoryItems(
+                supplierFuture.join(),
+                prevSupplierFuture?.join().orEmpty()
             )
         )
     }
@@ -1803,6 +1862,30 @@ class CompassAnalysisService(
         return summaryMapper.selectCategoryDailyRows(
             startDate, endDate, filter.warehouses, categoryName
         )
+    }
+
+    /** 供应商汇总：货号级日汇总就绪时走预聚合表，否则回退明细聚合 */
+    private fun querySupplierRows(
+        startDate: LocalDate,
+        endDate: LocalDate,
+        useDateIndex: Boolean,
+        filter: WarehouseFilter
+    ): List<CompassAnalysisCategoryRow> {
+        if (!summaryService.isMsnDailyReady()) {
+            return mapper.selectSupplierRows(
+                startDate, endDate, useDateIndex, filter.rules, filter.warehouses
+            )
+        }
+        val version = summaryService.dataVersion()
+        val key = "$startDate|$endDate|${filter.warehouses.sorted().joinToString(",")}"
+        val now = System.currentTimeMillis()
+        supplierRowsCache[key]
+            ?.takeIf { it.version == version && now - it.cachedAt < SUPPLIER_ROWS_TTL_MS }
+            ?.let { return it.rows }
+        val rows = summaryMapper.selectSupplierDailyRows(startDate, endDate, filter.warehouses)
+        if (supplierRowsCache.size > 200) supplierRowsCache.clear()
+        supplierRowsCache[key] = SupplierRowsCacheEntry(version, now, rows)
+        return rows
     }
 
     private fun queryCategoryRows(

@@ -16,6 +16,7 @@ import com.soofashion.mpts.module.inventory.dto.StockoutForecastPage
 import com.soofashion.mpts.module.inventory.dto.StockoutForecastSummary
 import com.soofashion.mpts.module.inventory.dto.StockoutMsnRow
 import com.soofashion.mpts.module.inventory.dto.StockoutPlatformSales
+import com.soofashion.mpts.module.inventory.dto.SupplierStockRow
 import com.soofashion.mpts.module.inventory.dto.WarehouseOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -70,6 +71,7 @@ class StockoutForecastService(
         const val ALL = "ALL"
         const val VIP_PREFIX = "VIP:"
         const val DEFAULT_LEAD_TIME_DAYS = 10
+        const val UNKNOWN_SUPPLIER = "未设置供应商"
 
         /** 预估结果缓存：导入后主动失效，TTL 仅兜底外部改库 */
         private const val BUILT_TTL_MS = 60_000L
@@ -147,7 +149,8 @@ class StockoutForecastService(
         val skuByBarcode: Map<String, ProductBarcodeRow>,
         val productByBarcode: Map<String, ProductBarcodeRow>,
         val productNameByMsn: Map<String, String>,
-        val leadTimeByOsn: Map<String, Int>
+        val leadTimeByOsn: Map<String, Int>,
+        val supplierByMsn: Map<String, String>
     )
 
     /** 货号主数据（图片 / 品类），按货号增量缓存 */
@@ -724,6 +727,18 @@ class StockoutForecastService(
             vipStock[name]?.let { BranchStockRow(name, it) }
         }
         val rows = built.rows
+        // 供应商维度：按商品资料供应商汇总参与预估货号的库存
+        val supplierByMsn = dimensions().supplierByMsn
+        val supplierAgg = HashMap<String, LongArray>()
+        rows.forEach { row ->
+            val name = supplierByMsn[row.msn] ?: UNKNOWN_SUPPLIER
+            val agg = supplierAgg.getOrPut(name) { LongArray(2) }
+            agg[0] += row.totalStock
+            agg[1] += 1
+        }
+        val supplierStocks = supplierAgg.entries
+            .sortedByDescending { it.value[0] }
+            .map { SupplierStockRow(it.key, it.value[0], it.value[1].toInt()) }
         val topRisk = rows
             .filter { it.status == OUT_OF_STOCK || it.status == LOW_STOCK }
             .sortedWith(compareBy({ it.sellableDays }, { it.totalStock }))
@@ -750,6 +765,7 @@ class StockoutForecastService(
                 BranchStockRow("云仓", cloudStock)
             ),
             vipBranches = vipBranches,
+            supplierStocks = supplierStocks,
             cloudBranches = emptyList(),
             topRisk = topRisk
         )
@@ -1005,6 +1021,9 @@ class StockoutForecastService(
             val leadTimeByOsn = mapper.selectProductLeadTimes()
                 .filter { it.osn.isNotBlank() }
                 .associate { it.osn to it.leadTimeDays }
+            val supplierByMsn = mapper.selectMsnSuppliers()
+                .filter { it.msn.isNotBlank() && it.supplier.isNotBlank() }
+                .associate { it.msn to it.supplier }
             val loaded = Dimensions(
                 version = version,
                 createdAt = System.currentTimeMillis(),
@@ -1013,7 +1032,8 @@ class StockoutForecastService(
                 skuByBarcode = skuMappings.associateBy { it.barcode },
                 productByBarcode = productMappings.associateBy { it.barcode },
                 productNameByMsn = productNameByMsn,
-                leadTimeByOsn = leadTimeByOsn
+                leadTimeByOsn = leadTimeByOsn,
+                supplierByMsn = supplierByMsn
             )
             dimensions = loaded
             return loaded
