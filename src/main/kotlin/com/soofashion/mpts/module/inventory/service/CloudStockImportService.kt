@@ -3,6 +3,7 @@ package com.soofashion.mpts.module.inventory.service
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper
 import com.soofashion.mpts.common.excel.ExcelSheetHandler
 import com.soofashion.mpts.common.excel.ExcelStreamReader
+import com.soofashion.mpts.common.excel.ZipExcelExtractor
 import com.soofashion.mpts.module.inventory.dao.CloudWarehouseStockMapper
 import com.soofashion.mpts.module.inventory.dto.CloudStockImportResult
 import com.soofashion.mpts.module.inventory.entity.CloudWarehouseStockEntity
@@ -15,7 +16,6 @@ import java.nio.file.Path
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ThreadLocalRandom
-import java.util.zip.ZipInputStream
 import kotlin.io.path.inputStream
 
 /**
@@ -294,7 +294,7 @@ class CloudStockImportService(
 
     /**
      * 解开上传文件为临时目录下的 Excel 路径列表。
-     * zip 逐个 entry 流式落盘，Excel 直接复制，全程不整份读进内存。
+     * zip 先整体落临时文件，再按编码回退解压（兼容 GBK 条目名）。
      */
     private fun extractExcelFiles(file: MultipartFile, tempDir: Path): List<Path> {
         val fileName = file.originalFilename?.lowercase() ?: ""
@@ -304,27 +304,9 @@ class CloudStockImportService(
             return listOf(target)
         }
 
-        val result = ArrayList<Path>()
-        file.inputStream.use { input ->
-            ZipInputStream(input).use { zis ->
-                var entry = zis.nextEntry
-                var index = 0
-                while (entry != null) {
-                    val entryName = entry.name.substringAfterLast('/').lowercase()
-                    if (!entry.isDirectory &&
-                        (entryName.endsWith(".xlsx") || entryName.endsWith(".xls")) &&
-                        !entryName.startsWith("~$")
-                    ) {
-                        val target = tempDir.resolve("entry-${index++}-$entryName")
-                        Files.newOutputStream(target).use { output -> zis.copyTo(output) }
-                        result.add(target)
-                    }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
-                }
-            }
-        }
-        return result
+        val zipFile = tempDir.resolve("upload.zip")
+        file.inputStream.use { input -> Files.newOutputStream(zipFile).use { input.copyTo(it) } }
+        return ZipExcelExtractor.extract(zipFile, tempDir)
     }
 
     private fun deleteRecursively(dir: Path) {
