@@ -1247,8 +1247,54 @@ class AppInitConfig {
             menuPermissionSeeds.forEach { ensureTree(0, it) }
             migrateFunctionViewGrants(jdbcTemplate)
             cleanupObsoletePermissions(jdbcTemplate)
+            migrateProductFunctionGrants(jdbcTemplate)
             flattenCompassAnalysisMenu(jdbcTemplate)
         }
+    }
+
+    /**
+     * 商品功能权限细分的一次性迁移：导出货表、计算销售分层、编辑补货/供应商信息从
+     * 原来的导出、编辑权限中拆出，先给持有旧权限的角色补授，避免升级后功能突然不可用。
+     */
+    private fun migrateProductFunctionGrants(jdbcTemplate: JdbcTemplate) {
+        val marker = "permission.product-function-split-migrated"
+        val migrated = jdbcTemplate.queryForList(
+            "SELECT config_key FROM sys_config WHERE config_key = ?",
+            String::class.java,
+            marker
+        ).isNotEmpty()
+        if (migrated) return
+
+        val grants = mapOf(
+            "product:list:export" to listOf("product:list:offering-export"),
+            "product:list:edit" to listOf(
+                "product:list:tier-calc",
+                "product:list:replenish-edit",
+                "product:list:supplier-edit"
+            )
+        )
+        grants.forEach { (sourceCode, targetCodes) ->
+            targetCodes.forEach { targetCode ->
+                jdbcTemplate.update(
+                    """
+                    INSERT IGNORE INTO sys_role_permission(role_id, permission_id)
+                    SELECT rp.role_id, np.id
+                    FROM sys_role_permission rp
+                    JOIN sys_permission op ON op.id = rp.permission_id
+                    JOIN sys_permission np ON np.code = ?
+                    WHERE op.code = ?
+                    """.trimIndent(),
+                    targetCode,
+                    sourceCode
+                )
+            }
+        }
+        jdbcTemplate.update(
+            "INSERT IGNORE INTO sys_config(config_key, config_value, remark) VALUES(?,?,?)",
+            marker,
+            "1",
+            "商品功能权限细分迁移标记"
+        )
     }
 
     /**
@@ -1446,7 +1492,11 @@ class AppInitConfig {
                         MenuPermissionSeed("发布爱库存", "product:list:publish", type = 2),
                         MenuPermissionSeed("查看成本", "product:list:cost-view", type = 2),
                         MenuPermissionSeed("查看底价", "product:list:floor-view", type = 2),
-                        MenuPermissionSeed("导入成本底价", "product:list:price-import", type = 2)
+                        MenuPermissionSeed("编辑成本底价", "product:list:price-import", type = 2, syncMeta = true),
+                        MenuPermissionSeed("导出货表", "product:list:offering-export", type = 2),
+                        MenuPermissionSeed("计算销售分层", "product:list:tier-calc", type = 2),
+                        MenuPermissionSeed("编辑补货信息", "product:list:replenish-edit", type = 2),
+                        MenuPermissionSeed("编辑供应商信息", "product:list:supplier-edit", type = 2)
                     )
                 ),
                 MenuPermissionSeed(

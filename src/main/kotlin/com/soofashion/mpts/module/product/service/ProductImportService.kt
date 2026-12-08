@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper
 import com.soofashion.mpts.module.product.dao.ProductMapper
 import com.soofashion.mpts.module.product.dao.ProductSkuMapper
 import com.soofashion.mpts.module.product.dto.ImportResult
+import com.soofashion.mpts.module.product.dto.ProductImportOptions
 import com.soofashion.mpts.module.product.dto.ProductPriceTemplateFile
 import com.soofashion.mpts.module.product.entity.ProductEntity
 import com.soofashion.mpts.module.product.entity.ProductSkuEntity
@@ -72,9 +73,15 @@ class ProductImportService(
     /**
      * 商品资料导入模板：表头 + 填写说明。
      *
-     * 基础资料必填，供应商、成本底价与唯品会字段均非必填。
+     * 基础资料必填，供应商、成本底价与唯品会字段均非必填；
+     * 提交人没有对应功能权限时，成本底价、供应商、补货列不会出现在模板中。
      */
-    fun buildImportTemplate(products: List<ProductEntity> = emptyList()): ProductPriceTemplateFile {
+    fun buildImportTemplate(
+        products: List<ProductEntity> = emptyList(),
+        options: ProductImportOptions = ProductImportOptions()
+    ): ProductPriceTemplateFile {
+        val columns = visibleTemplateColumns(options)
+        val headers = columns.map { it.title }
         XSSFWorkbook().use { workbook ->
             val headFont = workbook.createFont().apply {
                 bold = true
@@ -92,14 +99,14 @@ class ProductImportService(
             val sheet = workbook.createSheet("商品资料")
             val header = sheet.createRow(0)
             header.heightInPoints = 24f
-            TEMPLATE_HEADERS.forEachIndexed { index, title ->
+            headers.forEachIndexed { index, title ->
                 header.createCell(index).apply {
                     setCellValue(title)
                     cellStyle = headStyle
                 }
             }
-            TEMPLATE_WIDTHS.forEachIndexed { index, width ->
-                sheet.setColumnWidth(index, width * 256)
+            columns.forEachIndexed { index, column ->
+                sheet.setColumnWidth(index, column.width * 256)
             }
             sheet.createFreezePane(0, 1)
 
@@ -110,9 +117,11 @@ class ProductImportService(
                     QueryWrapper<ProductSkuEntity>().eq("osn", product.osn)
                 ).sortedWith(compareBy({ it.color ?: "" }, { it.size ?: "" }))
                 if (skus.isEmpty()) {
-                    fillTemplateRow(sheet.createRow(dataRow++), product, null)
+                    fillTemplateRow(sheet.createRow(dataRow++), product, null, headers)
                 } else {
-                    skus.forEach { sku -> fillTemplateRow(sheet.createRow(dataRow++), product, sku) }
+                    skus.forEach { sku ->
+                        fillTemplateRow(sheet.createRow(dataRow++), product, sku, headers)
+                    }
                 }
             }
 
@@ -131,11 +140,11 @@ class ProductImportService(
                     cellStyle = headStyle
                 }
             }
-            TEMPLATE_NOTES.forEachIndexed { index, (name, required, note) ->
+            columns.forEachIndexed { index, column ->
                 val row = notes.createRow(index + 1)
-                row.createCell(0).setCellValue(name)
-                row.createCell(1).setCellValue(required)
-                row.createCell(2).setCellValue(note)
+                row.createCell(0).setCellValue(column.title)
+                row.createCell(1).setCellValue(column.required)
+                row.createCell(2).setCellValue(column.note)
             }
             notes.setColumnWidth(0, 18 * 256)
             notes.setColumnWidth(1, 12 * 256)
@@ -147,11 +156,22 @@ class ProductImportService(
         }
     }
 
-    /** 把一条商品（可选带某个 SKU）写成模板数据行，列顺序与 TEMPLATE_HEADERS 一致 */
+    /** 按提交人权限过滤模板列：无权限的字段列直接不下发 */
+    private fun visibleTemplateColumns(options: ProductImportOptions): List<TemplateColumn> {
+        val hidden = buildSet {
+            if (!options.canEditPrice) addAll(listOf("含税成本", "唯品会底价"))
+            if (!options.canEditSupplier) addAll(listOf("供应商", "供应商编码"))
+            if (!options.canEditReplenish) addAll(listOf("是否可补", "货期(天)", "补货起订量"))
+        }
+        return TEMPLATE_COLUMNS.filter { it.title !in hidden }
+    }
+
+    /** 把一条商品（可选带某个 SKU）写成模板数据行，列顺序与传入表头一致 */
     private fun fillTemplateRow(
         row: org.apache.poi.ss.usermodel.Row,
         product: ProductEntity,
-        sku: ProductSkuEntity?
+        sku: ProductSkuEntity?,
+        headers: List<String>
     ) {
         val text = mapOf(
             "商品名称" to (product.name ?: ""),
@@ -184,7 +204,7 @@ class ProductImportService(
             "含税成本" to (sku?.costPrice ?: BigDecimal.ZERO),
             "唯品会底价" to (sku?.floorPrice ?: BigDecimal.ZERO)
         )
-        TEMPLATE_HEADERS.forEachIndexed { index, title ->
+        headers.forEachIndexed { index, title ->
             val cell = row.createCell(index)
             val num = numbers[title]
             if (num != null) cell.setCellValue(num.toDouble()) else cell.setCellValue(text[title] ?: "")
@@ -192,40 +212,37 @@ class ProductImportService(
     }
 
     companion object {
-        private val TEMPLATE_HEADERS = listOf(
-            "商品名称", "款号", "货号", "颜色", "尺码", "条码",
-            "三级品类", "品牌SN", "商品标签", "是否可补", "货期(天)", "补货起订量",
-            "供应商", "供应商编码",
-            "市场价", "销售价", "含税成本", "唯品会底价",
-            "唯品会SPU-ID", "唯品会MID", "唯品会尺码ID", "商品状态", "尺码状态"
+        private data class TemplateColumn(
+            val title: String,
+            val width: Int,
+            val required: String,
+            val note: String
         )
-        private val TEMPLATE_WIDTHS = intArrayOf(
-            36, 16, 20, 12, 10, 24, 16, 12, 20, 10, 10, 14, 24, 16, 12, 12, 12, 14, 20, 20, 20, 12, 12
-        )
-        private val TEMPLATE_NOTES = listOf(
-            Triple("商品名称", "是", "同一款号以第一行的商品名称为准"),
-            Triple("款号", "是", "一个款号对应一个商品"),
-            Triple("货号", "是", "款号 + 色号，按颜色区分"),
-            Triple("颜色", "是", "SKU 颜色"),
-            Triple("尺码", "是", "SKU 尺码"),
-            Triple("条码", "是", "全局唯一，用于 SKU 更新匹配"),
-            Triple("三级品类", "否", "商品三级品类"),
-            Triple("品牌SN", "否", "留空时取系统配置默认品牌；必须已在品牌管理中维护"),
-            Triple("商品标签", "否", "多个标签用逗号、分号或顿号分隔"),
-            Triple("是否可补", "否", "款维度；是/否、可补/不可补、1/0。留空新建默认可补，更新保留原值"),
-            Triple("货期(天)", "否", "款维度；0-365 的整数。留空新建默认 10 天，更新保留原值"),
-            Triple("补货起订量", "否", "款维度；0-99999 的整数。留空新建默认 0，更新保留原值"),
-            Triple("供应商", "否", "商品基础属性，同一款号多行填写同一个供应商"),
-            Triple("供应商编码", "否", "商品基础属性，支持按供应商编码批量筛选"),
-            Triple("市场价", "否", "留空按 0 处理"),
-            Triple("销售价", "否", "留空按 0 处理"),
-            Triple("含税成本", "否", "SKU 维度；留空时保留已有值"),
-            Triple("唯品会底价", "否", "SKU 维度；留空时保留已有值"),
-            Triple("唯品会SPU-ID", "否", "款级唯品会 SPU-ID"),
-            Triple("唯品会MID", "否", "货号级唯品会商品 ID"),
-            Triple("唯品会尺码ID", "否", "SKU 级唯品会尺码 ID"),
-            Triple("商品状态", "否", "商品上线 / 部分上线 / 商品下线，留空默认商品上线"),
-            Triple("尺码状态", "否", "尺码上线 / 尺码下线，留空默认尺码上线")
+
+        private val TEMPLATE_COLUMNS = listOf(
+            TemplateColumn("商品名称", 36, "是", "同一款号以第一行的商品名称为准"),
+            TemplateColumn("款号", 16, "是", "一个款号对应一个商品"),
+            TemplateColumn("货号", 20, "是", "款号 + 色号，按颜色区分"),
+            TemplateColumn("颜色", 12, "是", "SKU 颜色"),
+            TemplateColumn("尺码", 10, "是", "SKU 尺码"),
+            TemplateColumn("条码", 24, "是", "全局唯一，用于 SKU 更新匹配"),
+            TemplateColumn("三级品类", 16, "否", "商品三级品类"),
+            TemplateColumn("品牌SN", 12, "否", "留空时取系统配置默认品牌；必须已在品牌管理中维护"),
+            TemplateColumn("商品标签", 20, "否", "多个标签用逗号、分号或顿号分隔"),
+            TemplateColumn("是否可补", 10, "否", "款维度；是/否、可补/不可补、1/0。留空新建默认可补，更新保留原值"),
+            TemplateColumn("货期(天)", 10, "否", "款维度；0-365 的整数。留空新建默认 10 天，更新保留原值"),
+            TemplateColumn("补货起订量", 14, "否", "款维度；0-99999 的整数。留空新建默认 0，更新保留原值"),
+            TemplateColumn("供应商", 24, "否", "商品基础属性，同一款号多行填写同一个供应商"),
+            TemplateColumn("供应商编码", 16, "否", "商品基础属性，支持按供应商编码批量筛选"),
+            TemplateColumn("市场价", 12, "否", "留空按 0 处理"),
+            TemplateColumn("销售价", 12, "否", "留空按 0 处理"),
+            TemplateColumn("含税成本", 12, "否", "SKU 维度；留空时保留已有值"),
+            TemplateColumn("唯品会底价", 14, "否", "SKU 维度；留空时保留已有值"),
+            TemplateColumn("唯品会SPU-ID", 20, "否", "款级唯品会 SPU-ID"),
+            TemplateColumn("唯品会MID", 20, "否", "货号级唯品会商品 ID"),
+            TemplateColumn("唯品会尺码ID", 20, "否", "SKU 级唯品会尺码 ID"),
+            TemplateColumn("商品状态", 12, "否", "商品上线 / 部分上线 / 商品下线，留空默认商品上线"),
+            TemplateColumn("尺码状态", 12, "否", "尺码上线 / 尺码下线，留空默认尺码上线")
         )
     }
 
@@ -235,7 +252,10 @@ class ProductImportService(
      * @throws IllegalArgumentException 校验不通过（errors 在异常消息中聚合）
      */
     @Transactional
-    fun importExcel(file: MultipartFile): ImportResult {
+    fun importExcel(
+        file: MultipartFile,
+        options: ProductImportOptions = ProductImportOptions()
+    ): ImportResult {
         val errors = mutableListOf<String>()
         val defaultBrandSn = sysConfigService.getValue("product.default-brand-sn").trim()
         val brandNameMap = productBrandService.snNameMap()
@@ -342,8 +362,12 @@ class ProductImportService(
                     ?.toBigDecimalOrNull() ?: BigDecimal.ZERO
                 if (marketPrice < BigDecimal.ZERO) errors += "第${rowNum}行：市场价不能为负"
                 if (salePrice < BigDecimal.ZERO) errors += "第${rowNum}行：唯品价不能为负"
-                val costPrice = cell(headerMap["含税成本"])?.toBigDecimalOrNull()
-                val floorPrice = cell(headerMap["唯品会底价"])?.toBigDecimalOrNull()
+                val costPrice = if (options.canEditPrice) {
+                    cell(headerMap["含税成本"])?.toBigDecimalOrNull()
+                } else null
+                val floorPrice = if (options.canEditPrice) {
+                    cell(headerMap["唯品会底价"])?.toBigDecimalOrNull()
+                } else null
                 if (costPrice != null && costPrice < BigDecimal.ZERO) {
                     errors += "第${rowNum}行：含税成本不能为负"
                 }
@@ -353,12 +377,16 @@ class ProductImportService(
                 val stock = cell(headerMap["可售库存"])?.toIntOrNull() ?: 0
                 if (stock < 0) errors += "第${rowNum}行：库存不能为负"
 
-                val rawReplenishable = cell(headerMap["是否可补"])
+                val rawReplenishable = if (options.canEditReplenish) {
+                    cell(headerMap["是否可补"])
+                } else null
                 val replenishable = parseReplenishable(rawReplenishable)
                 if (!rawReplenishable.isNullOrBlank() && replenishable == null) {
                     errors += "第${rowNum}行：是否可补无法识别：$rawReplenishable"
                 }
-                val rawLeadTime = cell(headerMap["货期(天)"]) ?: cell(headerMap["货期"])
+                val rawLeadTime = if (options.canEditReplenish) {
+                    cell(headerMap["货期(天)"]) ?: cell(headerMap["货期"])
+                } else null
                 val leadTimeDays = rawLeadTime?.toIntOrNull()
                 if (!rawLeadTime.isNullOrBlank() && leadTimeDays == null) {
                     errors += "第${rowNum}行：货期必须为整数：$rawLeadTime"
@@ -366,7 +394,9 @@ class ProductImportService(
                 if (leadTimeDays != null && (leadTimeDays < 0 || leadTimeDays > 365)) {
                     errors += "第${rowNum}行：货期需在 0-365 天之间"
                 }
-                val rawMoq = cell(headerMap["补货起订量"]) ?: cell(headerMap["起订量"])
+                val rawMoq = if (options.canEditReplenish) {
+                    cell(headerMap["补货起订量"]) ?: cell(headerMap["起订量"])
+                } else null
                 val replenishMoq = rawMoq?.toIntOrNull()
                 if (!rawMoq.isNullOrBlank() && replenishMoq == null) {
                     errors += "第${rowNum}行：补货起订量必须为整数：$rawMoq"
@@ -398,8 +428,8 @@ class ProductImportService(
                     category = cell(headerMap["三级品类"]) ?: "",
                     brandSn = brandSn,
                     brandName = brandName ?: "",
-                    supplier = cell(headerMap["供应商"]),
-                    supplierCode = cell(headerMap["供应商编码"]),
+                    supplier = if (options.canEditSupplier) cell(headerMap["供应商"]) else null,
+                    supplierCode = if (options.canEditSupplier) cell(headerMap["供应商编码"]) else null,
                     productStatus = productStatus ?: 1,
                     skuStatus = skuStatus ?: 1,
                     marketPrice = marketPrice,

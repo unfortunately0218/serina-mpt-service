@@ -687,6 +687,8 @@ class ProductService(
             val categories = normalizeFilterValues(category)
             val brandSns = normalizeFilterValues(brandSn)
             val supplierNames = normalizeFilterValues(supplier)
+            val pickedSuppliers = supplierNames.filter { !it.equals(FILTER_NONE, ignoreCase = true) }
+            val includeSupplierUnset = supplierNames.size > pickedSuppliers.size
             val supplierCodes = normalizeFilterValues(supplierCode)
             val tagValues = normalizeFilterValues(tags)
 
@@ -694,8 +696,20 @@ class ProductService(
                 .like(!name.isNullOrBlank(), "name", name?.trim())
                 .`in`(categories.isNotEmpty(), "category", categories)
                 .`in`(brandSns.isNotEmpty(), "brand_sn", brandSns)
-                .`in`(supplierNames.isNotEmpty(), "supplier", supplierNames)
                 .`in`(supplierCodes.isNotEmpty(), "supplier_code", supplierCodes)
+
+            // 供应商筛选：NONE 表示未设置，可与具体供应商并选取并集
+            if (includeSupplierUnset) {
+                wrapper.and { nested ->
+                    if (pickedSuppliers.isNotEmpty()) {
+                        nested.`in`("supplier", pickedSuppliers).or().eq("supplier", "")
+                    } else {
+                        nested.eq("supplier", "")
+                    }
+                }
+            } else {
+                wrapper.`in`(pickedSuppliers.isNotEmpty(), "supplier", pickedSuppliers)
+            }
 
             // 标签存 JSON 数组（如 ["流量-高效"]），多选时要求同时包含全部所选标签
             tagValues.forEach { tag ->
@@ -728,7 +742,7 @@ class ProductService(
                 wrapper.apply(if (aikucunUploaded) exists else "NOT $exists")
             }
 
-            // 销售分层：1-5 为销量分层，0 表示尚未计算，其余按附加分层标签匹配；多选取并集
+            // 销售分层：1-6 为销量分层，0 表示尚未计算，其余按附加分层标签匹配；多选取并集
             applySalesTierFilter(wrapper, salesTier)
             // 平台独占 / 平台保留：按平台名匹配，NONE 表示未设置
             applyLockFilter(wrapper, "product_exclusive", exclusivePlatform)
@@ -781,7 +795,7 @@ class ProductService(
     /**
      * 销售分层筛选。
      *
-     * 取值约定：`1`-`5` 为销量分层（爆款/畅销款/平销款/动销款/滞销款），
+     * 取值约定：`1`-`6` 为销量分层（爆款/畅销款/平销款/动销款/滞销款/新品），
      * `0` 表示尚未计算分层，其余值按附加分层标签（过季下架款 / 非应季爆款 / 应季款）匹配。
      * 多选取并集：命中任一条件即返回。
      */
@@ -789,7 +803,7 @@ class ProductService(
         val items = normalizeFilterValues(values)
         if (items.isEmpty()) return
 
-        val levels = items.mapNotNull { it.toIntOrNull() }.filter { it in 0..5 }
+        val levels = items.mapNotNull { it.toIntOrNull() }.filter { it in 0..6 }
         val tagNames = items.filter { it.toIntOrNull() == null }
         val params = mutableListOf<Any>()
         val orParts = mutableListOf<String>()

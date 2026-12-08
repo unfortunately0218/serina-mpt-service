@@ -37,6 +37,9 @@ class ChunkUploadController(
     @RequiresPermission(
         "product:list:create",
         "product:list:edit",
+        "product:list:import",
+        "product:list:supplier-edit",
+        "product:list:price-import",
         "product:qualification:edit",
         "system:config:write",
         "order:jst:import"
@@ -53,6 +56,9 @@ class ChunkUploadController(
     @RequiresPermission(
         "product:list:create",
         "product:list:edit",
+        "product:list:import",
+        "product:list:supplier-edit",
+        "product:list:price-import",
         "product:qualification:edit",
         "system:config:write",
         "order:jst:import"
@@ -74,6 +80,9 @@ class ChunkUploadController(
     @RequiresPermission(
         "product:list:create",
         "product:list:edit",
+        "product:list:import",
+        "product:list:supplier-edit",
+        "product:list:price-import",
         "product:qualification:edit",
         "system:config:write",
         "order:jst:import"
@@ -90,6 +99,9 @@ class ChunkUploadController(
     @RequiresPermission(
         "product:list:create",
         "product:list:edit",
+        "product:list:import",
+        "product:list:supplier-edit",
+        "product:list:price-import",
         "product:qualification:edit",
         "system:config:write",
         "order:jst:import"
@@ -107,6 +119,9 @@ class ChunkUploadController(
     @RequiresPermission(
         "product:list:create",
         "product:list:edit",
+        "product:list:import",
+        "product:list:supplier-edit",
+        "product:list:price-import",
         "product:qualification:edit",
         "system:config:write",
         "order:jst:import"

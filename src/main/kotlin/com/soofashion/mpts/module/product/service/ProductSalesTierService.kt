@@ -15,9 +15,13 @@ import java.math.BigDecimal
 import java.math.RoundingMode
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.temporal.ChronoUnit
 
 /**
  * 商品销售分层
+ *
+ * 参与范围：只有唯品会首次上架时间（compass_msn_shelf）存在的款才参与计算与打标签；
+ * 首次上架不足 14 天的款直接算作「新品」（tier 6）。
  *
  * 标准（一个款可命中多个分层）：
  * - 销量分层（互斥，按门槛从高到低取第一个命中项）：
@@ -53,15 +57,25 @@ class ProductSalesTierService(
             return SalesTierCalcVO(calcAt = calcAt, elapsedMs = System.currentTimeMillis() - started)
         }
 
+        val osns = products.map { it.osn }.filter { it.isNotBlank() }.distinct()
+
         // 销量口径与列表一致：分批取，避免单条 SQL 参数过多
-        val salesMap = products.map { it.osn }
-            .distinct()
+        val salesMap = osns
             .chunked(SALES_QUERY_BATCH)
             .flatMap { batch -> productSalesStatsService.statsByOsn(batch).entries }
             .associate { it.key to it.value }
 
-        val currentSeason = currentSeasonChar(LocalDate.now())
-        val rows = products.map { product ->
+        // 唯品会首次上架时间：没有记录的款不参与分层计算与打标签
+        val firstShelfMap = osns
+            .chunked(SALES_QUERY_BATCH)
+            .flatMap { batch -> tierMapper.selectFirstShelfDatesByOsns(batch) }
+            .filter { it.firstDate != null }
+            .associate { it.osn to it.firstDate!! }
+
+        val today = LocalDate.now()
+        val currentSeason = currentSeasonChar(today)
+        val rows = products.mapNotNull { product ->
+            val firstShelf = firstShelfMap[product.osn] ?: return@mapNotNull null
             val sales = salesMap[product.osn]
             val q7 = sales?.quantity7d ?: 0L
             val q30 = sales?.quantity30d ?: 0L
@@ -79,9 +93,13 @@ class ProductSalesTierService(
                 if (inSeason) add(TAG_IN_SEASON)
             }
 
+            // 首次上架不足 14 天按新品计，不参与销量分层
+            val listedDays = ChronoUnit.DAYS.between(firstShelf, today)
+            val tier = if (listedDays < NEW_PRODUCT_DAYS) TIER_NEW_PRODUCT else tierOf(daily, q7)
+
             ProductSalesTierEntity(
                 osn = product.osn,
-                tier = tierOf(daily, q7),
+                tier = tier,
                 tags = objectMapper.writeValueAsString(tags),
                 salesQty7d = q7,
                 salesQty30d = q30,
@@ -92,10 +110,10 @@ class ProductSalesTierService(
         }
 
         rows.chunked(UPSERT_BATCH).forEach { batch -> tierMapper.upsertBatch(batch) }
-        // 商品已删除的款不再保留分层结果
-        val osns = rows.map { it.osn }
-        if (osns.isNotEmpty()) {
-            tierMapper.delete(QueryWrapper<ProductSalesTierEntity>().notIn("osn", osns))
+        // 商品已删除或不再参与计算的款不保留分层结果
+        val tieredOsns = rows.map { it.osn }
+        if (tieredOsns.isNotEmpty()) {
+            tierMapper.delete(QueryWrapper<ProductSalesTierEntity>().notIn("osn", tieredOsns))
         }
 
         val tierCounts = TIER_NAMES.keys.associateWith { tier -> rows.count { it.tier == tier } }
@@ -182,8 +200,13 @@ class ProductSalesTierService(
             2 to "畅销款",
             3 to "平销款",
             4 to "动销款",
-            5 to "滞销款"
+            5 to "滞销款",
+            6 to "新品"
         )
+
+        /** 新品：唯品会首次上架时间不足该天数 */
+        const val NEW_PRODUCT_DAYS = 14L
+        const val TIER_NEW_PRODUCT = 6
 
         val DAILY_BLOCKBUSTER = BigDecimal("30")
         val DAILY_HOT = BigDecimal("15")

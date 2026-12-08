@@ -38,7 +38,7 @@ class ProductSalesTierController(
      * 全量计算销售分层（按款号），返回各分层命中数量
      */
     @OperationLog(module = "商品管理", action = "计算销售分层")
-    @RequiresPermission("product:list:edit")
+    @RequiresPermission("product:list:tier-calc")
     @PostMapping("/calc")
     fun calc(): ResponseResult<SalesTierCalcVO> {
         return try {

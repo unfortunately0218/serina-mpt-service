@@ -11,7 +11,7 @@ import java.time.LocalDateTime
 /**
  * 商品销售分层计算结果（product_sales_tier）
  *
- * 一个款（osn）可同时命中多个分层：tier 为销量分层（1-5，互斥单选），
+ * 一个款（osn）可同时命中多个分层：tier 为销量分层（1-6，互斥单选），
  * tags 为季节/状态附加分层（可多个，JSON 数组字符串）。
  */
 @TableName("product_sales_tier")
@@ -22,7 +22,7 @@ data class ProductSalesTierEntity(
     /** 款号 */
     var osn: String = "",
 
-    /** 销量分层：1-爆款 2-畅销款 3-平销款 4-动销款 5-滞销款 0-未计算 */
+    /** 销量分层：1-爆款 2-畅销款 3-平销款 4-动销款 5-滞销款 6-新品 0-未计算 */
     var tier: Int = 0,
 
     /** 附加分层（JSON 数组），如 ["过季下架款","应季款"] */

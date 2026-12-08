@@ -8,8 +8,8 @@ import org.springframework.web.cors.CorsConfiguration
 import org.springframework.web.cors.CorsConfigurationSource
 
 /**
- * 跨域策略：开发环境放开，生产仅允许 app.hosts.*（环境变量/配置文件）或
- * sys_config 中 host.backend / host.frontend 配置的域名，支持逗号分隔多个域名。
+ * 跨域策略：开发环境放开，生产仅允许 app.hosts.*（环境变量/配置文件）与
+ * sys_config 中 host.backend / host.frontend 配置的域名（两者合并），支持逗号分隔多个域名。
  *
  * 未配置任何域名时回退为放开（与原行为一致），避免配置缺失导致前端整体不可用。
  */

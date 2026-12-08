@@ -8,6 +8,7 @@ import com.soofashion.mpts.common.mq.TaskJobTypes
 import com.soofashion.mpts.common.mq.TaskQueue
 import com.soofashion.mpts.module.product.dao.ImportTaskMapper
 import com.soofashion.mpts.module.product.dto.ImportResult
+import com.soofashion.mpts.module.product.dto.ProductImportOptions
 import com.soofashion.mpts.module.product.entity.ImportTaskEntity
 import com.soofashion.mpts.module.product.support.InMemoryMultipartFile
 import com.soofashion.mpts.module.storage.service.FileStorageService
@@ -36,12 +37,18 @@ class ImportTaskService(
 ) {
     private val log = LoggerFactory.getLogger(ImportTaskService::class.java)
 
-    fun submitExcel(key: String, fileName: String, operator: String): Long {
+    fun submitExcel(
+        key: String,
+        fileName: String,
+        operator: String,
+        options: ProductImportOptions = ProductImportOptions()
+    ): Long {
         val task = ImportTaskEntity(
             taskType = "EXCEL",
             storageKey = key,
             fileName = fileName,
-            createdBy = operator
+            createdBy = operator,
+            payloadJson = objectMapper.writeValueAsString(options)
         )
         importTaskMapper.insert(task)
         val taskId = task.id!!
@@ -118,7 +125,10 @@ class ImportTaskService(
             val file = InMemoryMultipartFile(bytes, task.fileName.ifBlank { InMemoryMultipartFile.fileNameOf(task.storageKey) })
 
             val result: ImportResult = when (task.taskType) {
-                "EXCEL" -> productImportService.importExcel(file)
+                "EXCEL" -> productImportService.importExcel(
+                    file,
+                    parseImportOptions(task.payloadJson)
+                )
                 "SIZE" -> productSizeImportService.importExcel(file)
                 "SUPPLIER" -> productSupplierImportService.importExcel(file)
                 "IMAGES" -> productImageImportService.importZip(file)
@@ -145,5 +155,13 @@ class ImportTaskService(
         importTaskMapper.update(null,
             UpdateWrapper<ImportTaskEntity>().eq("id", taskId).set("status", status)
         )
+    }
+
+    /** 旧任务没有 payload，按全字段可写处理 */
+    private fun parseImportOptions(payloadJson: String?): ProductImportOptions {
+        if (payloadJson.isNullOrBlank()) return ProductImportOptions()
+        return runCatching {
+            objectMapper.readValue(payloadJson, ProductImportOptions::class.java)
+        }.getOrDefault(ProductImportOptions())
     }
 }

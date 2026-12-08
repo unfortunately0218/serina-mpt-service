@@ -7,7 +7,7 @@ import java.time.LocalDateTime
  * 商品销售分层结果（一个款可命中多个分层）
  */
 data class ProductSalesTierVO(
-    /** 销量分层：1-爆款 2-畅销款 3-平销款 4-动销款 5-滞销款 0-未计算 */
+    /** 销量分层：1-爆款 2-畅销款 3-平销款 4-动销款 5-滞销款 6-新品 0-未计算（未上架唯品会不参与） */
     val tier: Int = 0,
 
     /** 销量分层名称 */
@@ -47,7 +47,7 @@ data class SalesTierCalcVO(
     /** 参与计算的款数 */
     val total: Int = 0,
 
-    /** 各销量分层命中款数，key 为分层等级 1-5 */
+    /** 各销量分层命中款数，key 为分层等级 1-6 */
     val tierCounts: Map<Int, Int> = emptyMap(),
 
     /** 各附加分层命中款数 */

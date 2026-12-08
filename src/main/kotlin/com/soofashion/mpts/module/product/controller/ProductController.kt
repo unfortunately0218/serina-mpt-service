@@ -69,7 +69,7 @@ class ProductController(
     @PostMapping
     fun create(@RequestBody request: ProductCreateDTO): ResponseResult<Long> {
         return try {
-            ResponseResult.success(productService.create(request))
+            ResponseResult.success(productService.create(sanitizeCreate(request)))
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "创建商品失败")
         }
@@ -77,13 +77,15 @@ class ProductController(
 
     /**
      * 更新商品
+     *
+     * 供应商与补货字段按功能权限裁剪（null = 不修改），避免绕过页面直接改字段。
      */
     @OperationLog(module = "商品管理", action = "更新商品")
     @RequiresPermission("product:list:edit")
     @PutMapping("/{id}")
     fun update(@PathVariable id: Long, @RequestBody request: ProductUpdateDTO): ResponseResult<Boolean> {
         return try {
-            ResponseResult.success(productService.update(id, request))
+            ResponseResult.success(productService.update(id, sanitizeUpdate(request)))
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "更新商品失败")
         }
@@ -93,7 +95,7 @@ class ProductController(
      * 批量修改款维度补货属性（是否可补 / 货期）
      */
     @OperationLog(module = "商品管理", action = "批量修改补货属性")
-    @RequiresPermission("product:list:edit")
+    @RequiresPermission("product:list:replenish-edit")
     @PutMapping("/batch")
     fun batchPatch(@RequestBody request: ProductBatchPatchDTO): ResponseResult<Int> {
         return try {
@@ -273,13 +275,24 @@ class ProductController(
     }
 
     /**
-     * 提交商品导出任务（Excel / 图片包）：ids 非空时按勾选导出，否则按筛选条件导出
+     * 提交商品导出任务（Excel / 图片包 / 货盘表）：ids 非空时按勾选导出，否则按筛选条件导出
+     *
+     * 货盘表单独由「导出货表」权限控制，Excel / 图片包由「导出商品」控制。
      */
     @OperationLog(module = "商品管理", action = "提交商品导出任务")
-    @RequiresPermission("product:list:export")
+    @RequiresPermission("product:list:export", "product:list:offering-export")
     @PostMapping("/export/task")
     fun submitExportTask(@RequestBody request: ProductExportTaskDTO): ResponseResult<Long> {
         return try {
+            val exportType = request.exportType?.uppercase() ?: "EXCEL"
+            val allowed = if (exportType == "OFFERING") {
+                can("product:list:offering-export")
+            } else {
+                can("product:list:export")
+            }
+            if (!allowed) {
+                return ResponseResult.error(if (exportType == "OFFERING") "无导出货表权限" else "无导出权限")
+            }
             ResponseResult.success(productExportTaskService.submit(request, currentUsername()))
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "提交导出任务失败")
@@ -289,7 +302,7 @@ class ProductController(
     /**
      * 当前用户的导出任务列表
      */
-    @RequiresPermission("product:list:export")
+    @RequiresPermission("product:list:export", "product:list:offering-export")
     @GetMapping("/export/tasks")
     fun listExportTasks(
         @RequestParam(required = false, defaultValue = "20") limit: Int
@@ -304,7 +317,7 @@ class ProductController(
     /**
      * 下载已完成的导出文件
      */
-    @RequiresPermission("product:list:export")
+    @RequiresPermission("product:list:export", "product:list:offering-export")
     @GetMapping("/export/task/{id}/download")
     fun downloadExportTask(@PathVariable id: Long): ResponseEntity<StreamingResponseBody> {
         val task = productExportTaskService.getTask(id)
@@ -416,7 +429,7 @@ class ProductController(
     @PostMapping("/sku")
     fun addSku(@RequestBody request: SkuAddDTO): ResponseResult<Long> {
         return try {
-            ResponseResult.success(productSkuService.addSku(request))
+            ResponseResult.success(productSkuService.addSku(sanitizeSkuAdd(request)))
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "添加SKU失败")
         }
@@ -430,7 +443,18 @@ class ProductController(
     @PostMapping("/sku/batch")
     fun batchAddSkus(@RequestBody request: SkuBatchAddDTO): ResponseResult<Int> {
         return try {
-            ResponseResult.success(productSkuService.batchAddSkus(request))
+            val sanitized = request.copy(
+                skus = request.skus.map { item ->
+                    if (!can("product:list:price-import") || !can("product:list:replenish-edit")) {
+                        item.copy(
+                            costPrice = if (can("product:list:price-import")) item.costPrice else null,
+                            floorPrice = if (can("product:list:price-import")) item.floorPrice else null,
+                            replenishable = if (can("product:list:replenish-edit")) item.replenishable else true
+                        )
+                    } else item
+                }
+            )
+            ResponseResult.success(productSkuService.batchAddSkus(sanitized))
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "批量添加SKU失败")
         }
@@ -444,7 +468,12 @@ class ProductController(
     @PutMapping("/sku/{id}")
     fun updateSku(@PathVariable id: Long, @RequestBody request: SkuUpdateDTO): ResponseResult<Boolean> {
         return try {
-            ResponseResult.success(productSkuService.updateSku(id, request))
+            val sanitized = request.copy(
+                costPrice = if (can("product:list:price-import")) request.costPrice else null,
+                floorPrice = if (can("product:list:price-import")) request.floorPrice else null,
+                replenishable = if (can("product:list:replenish-edit")) request.replenishable else null
+            )
+            ResponseResult.success(productSkuService.updateSku(id, sanitized))
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "更新SKU失败")
         }
@@ -479,6 +508,30 @@ class ProductController(
     }
 
     // ====================== 私有工具 ======================
+
+    /** 无「编辑供应商信息」「编辑补货信息」权限时，创建请求里的对应字段按默认值落库 */
+    private fun sanitizeCreate(request: ProductCreateDTO): ProductCreateDTO = request.copy(
+        supplier = if (can("product:list:supplier-edit")) request.supplier else "",
+        supplierCode = if (can("product:list:supplier-edit")) request.supplierCode else "",
+        replenishable = if (can("product:list:replenish-edit")) request.replenishable else true,
+        leadTimeDays = if (can("product:list:replenish-edit")) request.leadTimeDays else 10,
+        replenishMoq = if (can("product:list:replenish-edit")) request.replenishMoq else 0
+    )
+
+    /** 更新请求里无权限的字段置空，服务端语义为「不修改」 */
+    private fun sanitizeUpdate(request: ProductUpdateDTO): ProductUpdateDTO = request.copy(
+        supplier = if (can("product:list:supplier-edit")) request.supplier else null,
+        supplierCode = if (can("product:list:supplier-edit")) request.supplierCode else null,
+        replenishable = if (can("product:list:replenish-edit")) request.replenishable else null,
+        leadTimeDays = if (can("product:list:replenish-edit")) request.leadTimeDays else null,
+        replenishMoq = if (can("product:list:replenish-edit")) request.replenishMoq else null
+    )
+
+    private fun sanitizeSkuAdd(request: SkuAddDTO): SkuAddDTO = request.copy(
+        costPrice = if (can("product:list:price-import")) request.costPrice else null,
+        floorPrice = if (can("product:list:price-import")) request.floorPrice else null,
+        replenishable = if (can("product:list:replenish-edit")) request.replenishable else true
+    )
 
     private fun currentUsername(): String {
         val auth = SecurityContextHolder.getContext().authentication ?: return "system"

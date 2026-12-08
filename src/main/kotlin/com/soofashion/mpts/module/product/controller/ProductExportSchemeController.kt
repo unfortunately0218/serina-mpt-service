@@ -32,7 +32,7 @@ class ProductExportSchemeController(
     /**
      * 货盘表可选导出维度（前端勾选面板）
      */
-    @RequiresPermission("product:list:export")
+    @RequiresPermission("product:list:export", "product:list:offering-export")
     @GetMapping("/offering/fields")
     fun offeringFields(): ResponseResult<List<OfferingFieldDTO>> =
         ResponseResult.success(
@@ -42,7 +42,7 @@ class ProductExportSchemeController(
     /**
      * 当前用户的导出方案列表
      */
-    @RequiresPermission("product:list:export")
+    @RequiresPermission("product:list:export", "product:list:offering-export")
     @GetMapping("/schemes")
     fun listSchemes(
         @RequestParam(required = false, defaultValue = "OFFERING") exportType: String
@@ -58,7 +58,7 @@ class ProductExportSchemeController(
      * 新建导出方案（保存勾选的维度）
      */
     @OperationLog(module = "商品管理", action = "新增导出方案")
-    @RequiresPermission("product:list:export")
+    @RequiresPermission("product:list:export", "product:list:offering-export")
     @PostMapping("/schemes")
     fun createScheme(@RequestBody request: ProductExportSchemeSaveDTO): ResponseResult<Long> {
         return try {
@@ -72,7 +72,7 @@ class ProductExportSchemeController(
      * 更新导出方案（改名 / 改维度 / 设为默认）
      */
     @OperationLog(module = "商品管理", action = "修改导出方案")
-    @RequiresPermission("product:list:export")
+    @RequiresPermission("product:list:export", "product:list:offering-export")
     @PutMapping("/schemes/{id}")
     fun updateScheme(
         @PathVariable id: Long,
@@ -90,7 +90,7 @@ class ProductExportSchemeController(
      * 删除导出方案
      */
     @OperationLog(module = "商品管理", action = "删除导出方案")
-    @RequiresPermission("product:list:export")
+    @RequiresPermission("product:list:export", "product:list:offering-export")
     @DeleteMapping("/schemes/{id}")
     fun deleteScheme(@PathVariable id: Long): ResponseResult<Boolean> {
         return try {

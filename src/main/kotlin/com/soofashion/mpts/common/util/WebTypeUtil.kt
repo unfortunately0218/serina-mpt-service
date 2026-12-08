@@ -34,12 +34,12 @@ class WebTypeUtil(
         return getWebType(origin) == "backend"
     }
 
-    // 环境变量/配置文件（APP_HOSTS_FRONTEND 等）优先，支持逗号分隔多域名；未配置时回退 sys_config
+    // 环境变量/配置文件与 sys_config 合并生效：任一来源允许的域名都放行，配置文件不再完全遮蔽数据库配置
     private fun frontendHosts(): Set<String> =
-        splitHosts(frontendHostsProp.ifBlank { sysConfigService.getValue("host.frontend") })
+        splitHosts(frontendHostsProp) + splitHosts(sysConfigService.getValue("host.frontend"))
 
     private fun backendHosts(): Set<String> =
-        splitHosts(backendHostsProp.ifBlank { sysConfigService.getValue("host.backend") })
+        splitHosts(backendHostsProp) + splitHosts(sysConfigService.getValue("host.backend"))
 
     companion object {
         fun splitHosts(raw: String?): Set<String> =

@@ -4,6 +4,7 @@ import com.soofashion.mpts.common.annotation.OperationLog
 import com.soofashion.mpts.common.annotation.RequiresPermission
 import com.soofashion.mpts.common.mq.AsyncImportSubmitService
 import com.soofashion.mpts.common.vo.ResponseResult
+import com.soofashion.mpts.module.product.dto.ProductImportOptions
 import com.soofashion.mpts.module.product.dto.ProductPriceTemplateFile
 import com.soofashion.mpts.module.product.entity.ImportTaskEntity
 import com.soofashion.mpts.module.product.service.ImportTaskService
@@ -61,11 +62,11 @@ class ProductImportController(
             } else {
                 emptyList()
             }
-            productImportService.buildImportTemplate(products)
+            productImportService.buildImportTemplate(products, importOptions())
         }
 
     /** 下载供应商信息导入模板（款号、供应商、供应商编码） */
-    @RequiresPermission("product:list:import")
+    @RequiresPermission("product:list:supplier-edit")
     @GetMapping("/supplier/template")
     fun supplierTemplate(): ResponseEntity<*> =
         templateResponse { productSupplierImportService.buildTemplate() }
@@ -96,7 +97,12 @@ class ProductImportController(
         return try {
             val key = asyncImportSubmitService.storeFile("EXCEL", file)
             ResponseResult.success(
-                importTaskService.submitExcel(key, file.originalFilename ?: fileNameOf(key), currentUsername())
+                importTaskService.submitExcel(
+                    key,
+                    file.originalFilename ?: fileNameOf(key),
+                    currentUsername(),
+                    importOptions()
+                )
             )
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "商品资料导入失败")
@@ -118,7 +124,7 @@ class ProductImportController(
     }
 
     @OperationLog(module = "商品管理", action = "商品供应商信息导入")
-    @RequiresPermission("product:list:import")
+    @RequiresPermission("product:list:supplier-edit")
     @PostMapping("/supplier")
     fun importSupplier(@RequestParam("file") file: MultipartFile): ResponseResult<Long> {
         return try {
@@ -151,7 +157,7 @@ class ProductImportController(
     fun importExcelByKey(@RequestParam("key") key: String): ResponseResult<Long> {
         return try {
             ResponseResult.success(
-                importTaskService.submitExcel(key, fileNameOf(key), currentUsername())
+                importTaskService.submitExcel(key, fileNameOf(key), currentUsername(), importOptions())
             )
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "商品资料导入失败")
@@ -183,7 +189,7 @@ class ProductImportController(
         return try {
             val operator = currentUsername()
             val name = fileName.ifBlank { InMemoryMultipartFile.fileNameOf(key) }
-            ResponseResult.success(importTaskService.submitExcel(key, name, operator))
+            ResponseResult.success(importTaskService.submitExcel(key, name, operator, importOptions()))
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "提交导入任务失败")
         }
@@ -222,7 +228,7 @@ class ProductImportController(
     }
 
     @OperationLog(module = "商品管理", action = "提交商品供应商信息导入任务")
-    @RequiresPermission("product:list:import")
+    @RequiresPermission("product:list:supplier-edit")
     @PostMapping("/supplier/task")
     fun submitSupplierTask(
         @RequestParam("key") key: String,
@@ -237,7 +243,7 @@ class ProductImportController(
         }
     }
 
-    @RequiresPermission("product:list:import")
+    @RequiresPermission("product:list:import", "product:list:supplier-edit")
     @GetMapping("/task/{id}")
     fun getTask(@PathVariable id: Long): ResponseResult<ImportTaskEntity> {
         return try {
@@ -249,7 +255,7 @@ class ProductImportController(
         }
     }
 
-    @RequiresPermission("product:list:import")
+    @RequiresPermission("product:list:import", "product:list:supplier-edit")
     @GetMapping("/tasks")
     fun listTasks(@RequestParam(required = false, defaultValue = "20") limit: Int): ResponseResult<List<ImportTaskEntity>> {
         return try {
@@ -262,5 +268,18 @@ class ProductImportController(
     private fun currentUsername(): String {
         val auth = SecurityContextHolder.getContext().authentication ?: return "system"
         return (auth.principal as? CustomUserDetails)?.username ?: "system"
+    }
+
+    /** 提交时的功能权限快照：异步执行阶段已无登录上下文 */
+    private fun importOptions() = ProductImportOptions(
+        canEditPrice = can("product:list:price-import"),
+        canEditSupplier = can("product:list:supplier-edit"),
+        canEditReplenish = can("product:list:replenish-edit")
+    )
+
+    private fun can(permissionCode: String): Boolean {
+        val auth = SecurityContextHolder.getContext().authentication ?: return false
+        if (auth.authorities.any { it.authority == "ROLE_ADMIN" }) return true
+        return auth.authorities.any { it.authority == permissionCode }
     }
 }
