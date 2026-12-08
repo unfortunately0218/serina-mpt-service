@@ -33,7 +33,7 @@ class JwtAuthenticationFilter(
         val token = authHeader.substring(7)
         val username: String?
         try {
-            username = jwtUtil.getUsernameFromToken(token)
+            username = jwtUtil.parseAccessUsername(token)
         } catch (e: Exception) {
             // token 无效/过期：不直接写 401，清空认证上下文后继续过滤器链。
             // - permitAll 接口（如 /api/login/refresh，以 cookie 中的 refresh_token 为凭证）可正常放行；

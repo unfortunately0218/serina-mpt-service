@@ -1,7 +1,6 @@
 package com.soofashion.mpts.common.config
 
 import org.springframework.context.annotation.Configuration
-import org.springframework.web.servlet.config.annotation.CorsRegistry
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer
@@ -11,14 +10,6 @@ class WebConfig(
     private val signInterceptor: SignInterceptor,
     private val originInterceptor: OriginInterceptor
 ) : WebMvcConfigurer {
-    override fun addCorsMappings(registry: CorsRegistry) {
-        registry.addMapping("/**")
-            .allowedOriginPatterns("*")
-            .allowedMethods("*")
-            .allowedHeaders("*")
-            .allowCredentials(true)
-            .maxAge(3600)
-    }
 
     override fun addInterceptors(registry: InterceptorRegistry) {
         // 渠道回调/同步返回来自支付宝/微信服务器，无固定头与签名，两个拦截器均需放行

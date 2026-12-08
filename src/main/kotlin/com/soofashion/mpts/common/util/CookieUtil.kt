@@ -8,16 +8,19 @@ object CookieUtil {
         response: HttpServletResponse,
         name: String,
         value: String,
-        maxAge: Int
+        maxAge: Int,
+        secure: Boolean = false
     ) {
         val cookie = Cookie(name, value)
         cookie.path = "/"
         cookie.isHttpOnly = true
+        cookie.secure = secure
         cookie.maxAge = maxAge
+        cookie.setAttribute("SameSite", "Lax")
         response.addCookie(cookie)
     }
 
-    fun deleteCookie(response: HttpServletResponse, name: String) {
-        addCookie(response, name, "", 0)
+    fun deleteCookie(response: HttpServletResponse, name: String, secure: Boolean = false) {
+        addCookie(response, name, "", 0, secure)
     }
 }

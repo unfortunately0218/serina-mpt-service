@@ -7,9 +7,12 @@ import com.soofashion.mpts.module.product.dao.ProductMapper
 import com.soofashion.mpts.module.product.entity.ProductEntity
 import com.soofashion.mpts.module.product.entity.ProductImageEntity
 import com.soofashion.mpts.module.product.entity.ProductImageEntity.ImageType
+import com.soofashion.mpts.module.storage.service.ExternalResourceIngestService
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
 import java.time.LocalDateTime
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 
 /**
  * 罗盘导入后置任务：货号商品列表图回填
@@ -18,7 +21,7 @@ import java.time.LocalDateTime
  * 1. 只处理本次导入批次（batch_no）里的货号；
  * 2. 系统中该货号没有列表图（也没有主图可回退）时才回填；
  * 3. 图片取罗盘明细里的唯品会商品图片，去掉 `_420_531` 这类缩略后缀还原原图；
- * 4. 落库为 product_image（image_type=list，position=50），按货号（msn）归属。
+ * 4. 外链先下载入自有存储，落库为 product_image（image_type=list，position=50），按货号（msn）归属。
  *
  * 跑在 MQ worker 线程，不占用导入任务与 HTTP 请求。
  */
@@ -26,7 +29,8 @@ import java.time.LocalDateTime
 class CompassImageBackfillService(
     private val compassMapper: CompassSkuSalesMapper,
     private val productMapper: ProductMapper,
-    private val productImageMapper: ProductImageMapper
+    private val productImageMapper: ProductImageMapper,
+    private val externalResourceIngestService: ExternalResourceIngestService
 ) {
 
     private val log = LoggerFactory.getLogger(CompassImageBackfillService::class.java)
@@ -80,7 +84,7 @@ class CompassImageBackfillService(
             }
             .toSet()
 
-        var created = 0
+        val pending = mutableListOf<Triple<String, String, String>>() // osn, msn, 外链原图
         rows.forEach { row ->
             val osnRaw = row["osn"]?.toString()?.trim().orEmpty()
             val msn = row["msn"]?.toString()?.trim().orEmpty()
@@ -92,19 +96,43 @@ class CompassImageBackfillService(
 
             val url = toOriginalUrl(rawUrl)
             if (url.isEmpty()) return@forEach
+            pending += Triple(osn, msn, url)
+        }
+        if (pending.isEmpty()) return 0
 
-            productImageMapper.insert(
-                ProductImageEntity(
-                    osn = osn,
-                    msn = msn,
-                    imageType = ImageType.LIST,
-                    url = url,
-                    position = LIST_IMAGE_POSITION,
-                    createTime = LocalDateTime.now(),
-                    creator = "compass-backfill"
-                )
-            )
-            created++
+        // 外链下载入自有存储（限并发，避免导入后置任务串行拖长）
+        var created = 0
+        val executor = Executors.newFixedThreadPool(4) { runnable ->
+            Thread(runnable, "compass-image-ingest").apply { isDaemon = true }
+        }
+        try {
+            val futures = pending.map { (osn, msn, url) ->
+                executor.submit(Callable {
+                    runCatching {
+                        val key = externalResourceIngestService.ingestImage(
+                            url, "product-image", "compass-backfill"
+                        )
+                        ProductImageEntity(
+                            osn = osn,
+                            msn = msn,
+                            imageType = ImageType.LIST,
+                            url = key,
+                            position = LIST_IMAGE_POSITION,
+                            createTime = LocalDateTime.now(),
+                            creator = "compass-backfill"
+                        )
+                    }.onFailure {
+                        log.warn("列表图外链入库失败 osn={} url={}: {}", osn, url.take(200), it.message)
+                    }.getOrNull()
+                })
+            }
+            futures.forEach { future ->
+                val entity = runCatching { future.get() }.getOrNull() ?: return@forEach
+                productImageMapper.insert(entity)
+                created++
+            }
+        } finally {
+            executor.shutdown()
         }
         if (created > 0) {
             log.info("批次 {} 商品列表图回填完成，新增 {} 张", batchNo, created)

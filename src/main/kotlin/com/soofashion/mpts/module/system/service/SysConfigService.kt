@@ -1,6 +1,7 @@
 package com.soofashion.mpts.module.system.service
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper
+import com.soofashion.mpts.common.config.ConfigSecretCipher
 import com.soofashion.mpts.common.util.RedisUtil
 import com.soofashion.mpts.module.system.dao.SysConfigMapper
 import com.soofashion.mpts.module.system.entity.SysConfigEntity
@@ -12,7 +13,8 @@ import java.util.concurrent.TimeUnit
 @Service
 class SysConfigService(
     private val sysConfigMapper: SysConfigMapper,
-    private val redisUtil: RedisUtil
+    private val redisUtil: RedisUtil,
+    private val secretCipher: ConfigSecretCipher
 ) {
     private val defaultPrefix = "sys:config:"
     private val defaultSeconds = 300L // 缓存5分钟
@@ -29,8 +31,10 @@ class SysConfigService(
         val cacheKey = "$defaultPrefix$key"
         val cache = redisUtil.get(cacheKey) as? String
         if (cache != null) {
-            localCache[key] = LocalEntry(cache, now + localTtlMs)
-            return cache
+            // Redis 存密文，进程内缓存明文；历史明文值解密时原样返回
+            val value = secretCipher.decrypt(cache)
+            localCache[key] = LocalEntry(value, now + localTtlMs)
+            return value
         }
 
         val config = sysConfigMapper.selectOne(
@@ -40,8 +44,9 @@ class SysConfigService(
             return default
         }
 
-        val value = config.configValue ?: default
-        redisUtil.set(cacheKey, value, defaultSeconds, TimeUnit.SECONDS)
+        val raw = config.configValue ?: default
+        val value = secretCipher.decrypt(raw)
+        redisUtil.set(cacheKey, raw, defaultSeconds, TimeUnit.SECONDS)
         localCache[key] = LocalEntry(value, now + localTtlMs)
         return value
     }
@@ -72,7 +77,7 @@ class SysConfigService(
 
     fun setValue(key: String, value: Any) {
         sysConfigMapper.update(
-            SysConfigEntity().apply { configValue = value.toString() },
+            SysConfigEntity().apply { configValue = secretCipher.protect(key, value.toString()) },
             QueryWrapper<SysConfigEntity>().eq("config_key", key)
         )
         refreshCache(key)
@@ -83,7 +88,7 @@ class SysConfigService(
      */
     @Transactional
     fun upsertValues(values: List<Pair<String, String>>) {
-        val entries = values.associate { it.first to it.second }
+        val entries = values.associate { it.first to secretCipher.protect(it.first, it.second) }
         if (entries.isEmpty()) return
         val existing = sysConfigMapper.selectList(
             QueryWrapper<SysConfigEntity>().`in`("config_key", entries.keys)

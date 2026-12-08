@@ -240,7 +240,8 @@ class ProductImageThumbnailService(
         val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
             connectTimeout = 4000
             readTimeout = 8000
-            instanceFollowRedirects = true
+            // 不跟随跳转：白名单域名上的跳转可被利用绕过主域名校验
+            instanceFollowRedirects = false
             setRequestProperty("User-Agent", "Mozilla/5.0 (compatible; mpts-thumb/1.0)")
         }
         try {

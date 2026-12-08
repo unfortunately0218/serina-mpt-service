@@ -3,7 +3,9 @@ package com.soofashion.mpts.module.system.controller
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper
 import com.soofashion.mpts.common.annotation.OperationLog
 import com.soofashion.mpts.common.annotation.RequiresPermission
+import com.soofashion.mpts.common.config.ConfigSecretCipher
 import com.soofashion.mpts.common.vo.ResponseResult
+import com.soofashion.mpts.common.util.SysConfigSensitivity
 import com.soofashion.mpts.module.storage.service.ContentHash
 import com.soofashion.mpts.module.storage.service.FileStorageService
 import com.soofashion.mpts.module.system.dao.SysConfigMapper
@@ -31,37 +33,8 @@ class SysConfigController(
 ) {
 
     companion object {
-        /** 与 AdminPayController 保持一致的脱敏 key */
-        private val SENSITIVE = setOf(
-            "pay.alipay.private_key", "pay.alipay.public_key",
-            "pay.wechat.api_v3_key", "pay.wechat.private_key", "pay.wechat.cert_serial_no",
-            "weather.uapi.key"
-        )
-
-        /** 兜底：key 本身暗示凭证的也脱敏（非 pay 前缀的自定义密钥类配置） */
-        private val SENSITIVE_HINTS = listOf("private", "secret", "password", "api_v3")
-
-        /** key 含敏感词但实际是普通数值配置，不参与脱敏 */
-        private val NON_SENSITIVE = setOf("sign.secret.expire.hours")
-
-        /** 发信模板（短信/邮件）类配置一律不脱敏：模板 ID/CODE 不是凭证，需明文回显便于核对 */
-        private val NON_SENSITIVE_HINTS = listOf(".template.")
-
         /** 运行时状态键（非人工配置），不出现在配置列表中 */
         private const val HIDDEN_PREFIX = "ai.agent.session."
-
-        fun isSensitive(key: String): Boolean {
-            val lower = key.lowercase()
-            if (lower in NON_SENSITIVE) return false
-            if (NON_SENSITIVE_HINTS.any { lower.contains(it) }) return false
-            return lower in SENSITIVE || SENSITIVE_HINTS.any { lower.contains(it) }
-        }
-
-        fun mask(v: String): String {
-            if (v.isBlank()) return ""
-            if (v.length <= 8) return "****"
-            return v.take(6) + "****" + v.takeLast(4)
-        }
 
         private const val LOGO_MAX_BYTES = 2L * 1024 * 1024
         private val LOGO_EXT_TO_CONTENT_TYPE = mapOf(
@@ -99,7 +72,12 @@ class SysConfigController(
             ConfigItem(
                 id = it.id,
                 configKey = it.configKey,
-                configValue = if (isSensitive(it.configKey ?: "")) mask(it.configValue ?: "") else it.configValue,
+                configValue = if (SysConfigSensitivity.isSensitive(it.configKey ?: "")) {
+                    val raw = it.configValue ?: ""
+                    if (raw.startsWith(ConfigSecretCipher.PREFIX)) "****" else SysConfigSensitivity.mask(raw)
+                } else {
+                    it.configValue
+                },
                 remark = it.remark,
                 updateTime = it.updateTime
             )

@@ -19,17 +19,27 @@ class WebTypeUtil(private val sysConfigService: SysConfigService) {
 
     fun getWebType(origin: String?): String {
         if (profile == "dev") return "backend"
-        val host = origin?.replace("http://", "")?.replace("https://", "")?.trim() ?: ""
-        val backendHost = getBackendHost().trim()
-        val frontendHost = getFrontendHost().trim()
-        // 未配置任何来源域名时不限制 Origin（不拿空串做 contains，避免误判）
+        // 非浏览器客户端可能不带 Origin；此类请求仍需通过 X-Header 校验与 JWT 鉴权
+        val host = normalizeHost(origin)
+        if (host.isEmpty()) return "backend"
+        val backendHost = normalizeHost(getBackendHost())
+        val frontendHost = normalizeHost(getFrontendHost())
+        // 未配置任何来源域名时不限制 Origin
         if (backendHost.isEmpty() && frontendHost.isEmpty()) return "backend"
+        // 精确匹配主机名：旧实现用 contains，父域名/子串会被误判为合法来源
         return when {
-            backendHost.isNotEmpty() && backendHost.contains(host) -> "backend"
-            frontendHost.isNotEmpty() && frontendHost.contains(host) -> "frontend"
+            backendHost.isNotEmpty() && host == backendHost -> "backend"
+            frontendHost.isNotEmpty() && host == frontendHost -> "frontend"
             else -> throw RuntimeException("非法来源")
         }
     }
+
+    private fun normalizeHost(raw: String?): String =
+        raw.orEmpty().trim().lowercase()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore('/')
+            .substringBefore(':')
 
     fun isBackend(origin: String?): Boolean {
         return getWebType(origin) == "backend"

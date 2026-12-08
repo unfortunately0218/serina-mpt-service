@@ -7,6 +7,7 @@ import com.soofashion.mpts.module.product.dto.ImageAddDTO
 import com.soofashion.mpts.module.product.dto.ImageUpdateDTO
 import com.soofashion.mpts.module.product.entity.ProductImageEntity
 import com.soofashion.mpts.module.product.entity.ProductImageEntity.ImageType
+import com.soofashion.mpts.module.storage.service.ExternalResourceIngestService
 import com.soofashion.mpts.module.storage.service.FileStorageService
 import org.springframework.stereotype.Service
 import java.time.LocalDateTime
@@ -15,12 +16,14 @@ import java.time.LocalDateTime
  * 商品图片服务（product_image）
  *
  * 图片类型：列表图/透明图（每商品 1 张，按 osn+msn 组合判定）、主图/详情图/吊牌图（多张）。
- * DB 统一存 storage key；前端上传回传的是完整 URL，写入前经 [FileStorageService.normalizeKey] 归一化。
+ * DB 统一存 storage key；前端上传回传的是完整 URL，写入前经 [FileStorageService.normalizeKey] 归一化；
+ * 外链图片先下载入自有存储再落库，数据库不保存 http(s) 外链。
  */
 @Service
 class ProductImageService(
     private val productImageMapper: ProductImageMapper,
-    private val fileStorageService: FileStorageService
+    private val fileStorageService: FileStorageService,
+    private val externalResourceIngestService: ExternalResourceIngestService
 ) {
 
     /**
@@ -37,7 +40,7 @@ class ProductImageService(
             osn = request.osn.trim(),
             msn = request.msn?.trim(),
             imageType = request.imageType,
-            url = fileStorageService.normalizeKey(request.url.trim()),
+            url = storageKeyOf(request.url, "system"),
             position = request.position,
             createTime = LocalDateTime.now(),
             creator = "system"
@@ -67,7 +70,7 @@ class ProductImageService(
         val wrapper = UpdateWrapper<ProductImageEntity>().eq("id", id)
         wrapper.set("image_type", newType.value)
         wrapper.set("msn", newMsn)
-        request.url?.trim()?.let { wrapper.set("url", fileStorageService.normalizeKey(it)) }
+        request.url?.trim()?.let { wrapper.set("url", storageKeyOf(it, "system")) }
         request.position?.let { wrapper.set("position", it) }
         return productImageMapper.update(null, wrapper) > 0
     }
@@ -77,6 +80,16 @@ class ProductImageService(
      */
     fun getById(id: Long): ProductImageEntity? {
         return productImageMapper.selectById(id)
+    }
+
+    /** 外链先下载入自有存储，数据库只保存存储 key；自有存储 URL 仅归一化为 key */
+    private fun storageKeyOf(raw: String, creator: String): String {
+        val key = fileStorageService.normalizeKey(raw.trim())
+        return if (externalResourceIngestService.isExternal(key)) {
+            externalResourceIngestService.ingestImage(key, "product-image", creator)
+        } else {
+            key
+        }
     }
 
     /**

@@ -47,3 +47,6 @@ logs/
 
 ### 图片缩略图磁盘缓存（运行时生成）###
 uploads/thumb-cache/
+
+### 配置加密主密钥（运行时自动生成，禁止入库）###
+config/.mpts-config-secret

@@ -96,6 +96,15 @@ class JwtUtil(private val sysConfigService: SysConfigService) {
     }
 
     /**
+     * 仅接受访问令牌：刷新令牌有效期长，不能作为 Bearer 访问 API。
+     */
+    fun parseAccessUsername(token: String): String? {
+        val decoded = verifyToken(token)
+        if (decoded.getClaim("tokenType").asString() != "access") return null
+        return decoded.getClaim("username").asString()
+    }
+
+    /**
      * 获取token类型（access / refresh）
      */
     fun getTokenType(token: String): String? {

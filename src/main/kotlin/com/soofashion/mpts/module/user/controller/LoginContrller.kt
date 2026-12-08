@@ -10,6 +10,7 @@ import com.soofashion.mpts.module.user.service.LoginService
 import com.soofashion.mpts.module.user.vo.LoginTokenVo
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
+import org.springframework.http.HttpStatus
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RequestBody
@@ -103,10 +104,10 @@ class LoginContrller(
         response: HttpServletResponse
     ): ResponseResult<LoginTokenVo> {
         return try {
-            // 获取刷新令牌
-            val cookie = request.cookies.find { it.name == "refresh_token" }
+            // 获取刷新令牌（无任何 cookie 时 getCookies 为 null）
+            val cookie = request.cookies?.find { it.name == "refresh_token" }
             if (cookie == null) {
-                throw RuntimeException("用户未登录")
+                throw RuntimeException("登录状态已失效，请重新登录")
             }
 
             // 刷新令牌
@@ -118,7 +119,8 @@ class LoginContrller(
             // 返回结果
             ResponseResult.success(loginVo)
         } catch (e: Exception) {
-            ResponseResult.error(e.message ?: "登录失败")
+            // 刷新令牌失效属于会话过期，统一返回 401，前端据此跳登录而不是 500
+            ResponseResult.build(HttpStatus.UNAUTHORIZED, msg = e.message ?: "登录状态已失效，请重新登录")
         }
     }
 

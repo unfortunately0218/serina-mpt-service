@@ -19,7 +19,10 @@ import com.soofashion.mpts.module.user.entity.SysUserEntity
 import com.soofashion.mpts.module.user.vo.LoginTokenVo
 import com.soofashion.mpts.module.user.vo.SendCodeVO
 import jakarta.servlet.http.HttpServletResponse
+import org.springframework.beans.factory.annotation.Value
+import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.stereotype.Service
+import java.time.Duration
 import java.time.LocalDateTime
 import java.util.concurrent.TimeUnit
 
@@ -29,12 +32,51 @@ class LoginService(
     private val rsaKeyMapper: RsaKeyPairMapper,
     private val encryptUtil: EncryptUtil,
     private val redisUtil: RedisUtil,
+    private val stringRedisTemplate: StringRedisTemplate,
     private val sysConfigService: SysConfigService,
     private val webTypeUtil: WebTypeUtil,
     private val jwtUtil: JwtUtil,
     private val verifyCodeService: VerifyCodeService,
-    private val operationLogService: OperationLogService
+    private val operationLogService: OperationLogService,
+    @param:Value("\${spring.profiles.active}") private val profile: String
 ) {
+
+    companion object {
+        /** 密码登录：同一账号连续失败上限与统计/锁定时长 */
+        private const val MAX_PASSWORD_FAILS = 5L
+        private const val PASSWORD_FAIL_WINDOW_MINUTES = 15L
+    }
+
+    private fun failKey(account: String) = "login:pwd:fail:${account.trim().lowercase().take(64)}"
+
+    private fun lockKey(account: String) = "login:pwd:lock:${account.trim().lowercase().take(64)}"
+
+    private fun assertNotLocked(account: String) {
+        val key = lockKey(account)
+        if (stringRedisTemplate.hasKey(key) == true) {
+            val seconds = stringRedisTemplate.getExpire(key, TimeUnit.SECONDS).coerceAtLeast(1)
+            val minutes = ((seconds + 59) / 60).coerceAtLeast(1)
+            throw RuntimeException("密码错误次数过多，请 $minutes 分钟后再试")
+        }
+    }
+
+    private fun recordPasswordFailure(account: String) {
+        val key = failKey(account)
+        val count = stringRedisTemplate.opsForValue().increment(key) ?: 1L
+        if (count == 1L) {
+            stringRedisTemplate.expire(key, Duration.ofMinutes(PASSWORD_FAIL_WINDOW_MINUTES))
+        }
+        if (count >= MAX_PASSWORD_FAILS) {
+            stringRedisTemplate.opsForValue().set(
+                lockKey(account), "1", Duration.ofMinutes(PASSWORD_FAIL_WINDOW_MINUTES)
+            )
+            stringRedisTemplate.delete(key)
+        }
+    }
+
+    private fun clearPasswordFailures(account: String) {
+        stringRedisTemplate.delete(failKey(account))
+    }
 
     /**
      * 生成RSA密钥：
@@ -145,6 +187,8 @@ class LoginService(
         val account = encryptUtil.aesDecrypt(aesKey, encryptAccount)
         val password = encryptUtil.aesDecrypt(aesKey, encryptPassword)
 
+        assertNotLocked(account)
+
         return try {
             // 校验用户：可用 用户名/手机号/邮箱
             val user = userMapper.selectOne(
@@ -167,12 +211,14 @@ class LoginService(
 
             // 销毁密钥
             destroyRsaKey(publicKey)
+            clearPasswordFailures(account)
 
             // 生成并返回令牌
             val token = generateToken(user.username, isBackend)
             operationLogService.recordAuth(user.id, user.username, "密码登录", true)
             token
         } catch (e: Exception) {
+            recordPasswordFailure(account)
             operationLogService.recordAuth(null, account, "密码登录", false, e.message)
             throw e
         }
@@ -279,7 +325,8 @@ class LoginService(
             response = response,
             name = "refresh_token",
             value = info.refreshToken,
-            maxAge = ((info.expireAt - now) / 1000).toInt()
+            maxAge = ((info.expireAt - now) / 1000).toInt(),
+            secure = profile == "prod"
         )
 
         // 2. 设置访问令牌 Cookie（HttpOnly，短有效期）
@@ -287,7 +334,8 @@ class LoginService(
             response = response,
             name = "access_token",
             value = info.accessToken,
-            maxAge = ((info.accessExpireAt - now) / 1000).toInt()
+            maxAge = ((info.accessExpireAt - now) / 1000).toInt(),
+            secure = profile == "prod"
         )
     }
 
@@ -304,7 +352,10 @@ class LoginService(
      * @param refreshToken 刷新令牌
      */
     fun refreshToken(refreshToken: String): LoginTokenVo {
-        // 校验刷新令牌
+        // 校验刷新令牌类型，访问令牌不能用于续期
+        if (jwtUtil.getTokenType(refreshToken) != "refresh") {
+            throw RuntimeException("登录状态已失效，请重新登录")
+        }
         val username = jwtUtil.getUsernameFromToken(refreshToken)
 
         // 获取新访问令牌
