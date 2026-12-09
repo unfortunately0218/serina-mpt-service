@@ -97,37 +97,26 @@ class VipPricePlanController(
         }
     }
 
-    /** 导出报名表：专享价 / 优享降 / 快抢价（只导出价格体系里已有该等级价格的货号） */
+    /** 导出报名表：专享价 / 优享降 / 快抢价（只导出价格体系里已有该等级价格的货号）；勾选货号可能上千，走 POST body */
     @RequiresPermission("product:price-plan:export")
-    @GetMapping("/export")
-    fun export(
-        @RequestParam type: String,
-        @RequestParam(defaultValue = "3") level: Int,
-        @RequestParam(required = false) subLevel: Int? = null,
-        @RequestParam(required = false) osns: List<String>? = null,
-        @RequestParam(required = false) msns: List<String>? = null,
-        @RequestParam(required = false) category: List<String>? = null,
-        @RequestParam(defaultValue = "false") warnOnly: Boolean = false,
-        @RequestParam(required = false) online: Int? = null,
-        @RequestParam(required = false) salesAmountMin: BigDecimal? = null,
-        @RequestParam(required = false) salesAmountMax: BigDecimal? = null,
-        @RequestParam(required = false) styleSalesAmountMin: BigDecimal? = null,
-        @RequestParam(required = false) styleSalesAmountMax: BigDecimal? = null,
-        @RequestParam(required = false) remark: String? = null
-    ): ResponseEntity<*> {
+    @PostMapping("/export")
+    fun export(@RequestBody request: ReportExportRequest): ResponseEntity<*> {
         return try {
+            val level = request.level
             if (level !in VipPriceLevels.DAILY..VipPriceLevels.SPECIAL) {
                 return badRequest("价格等级不合法")
             }
-            if (type.equals(VipPricePlanService.REPORT_ENJOY, true)) {
-                val sub = subLevel ?: VipPriceLevels.PLATINUM
+            if (request.type.equals(VipPricePlanService.REPORT_ENJOY, true)) {
+                val sub = request.subLevel ?: VipPriceLevels.PLATINUM
                 if (sub >= level) {
                     return badRequest("优享降的价格等级必须高于专享价价格等级")
                 }
             }
             val file = planService.exportReport(
-                type, level, subLevel, osns, msns, category, warnOnly, online,
-                salesAmountMin, salesAmountMax, styleSalesAmountMin, styleSalesAmountMax, remark
+                request.type, level, request.subLevel, request.osns, request.msns, request.category,
+                request.warnOnly ?: false, request.online,
+                request.salesAmountMin, request.salesAmountMax,
+                request.styleSalesAmountMin, request.styleSalesAmountMax, request.remark
             )
             xlsxResponse(file)
         } catch (e: Exception) {
@@ -137,33 +126,17 @@ class VipPricePlanController(
         }
     }
 
-    /** 导出款式价格体系（当前筛选范围，勾选/全部通用） */
+    /** 导出款式价格体系（当前筛选范围，勾选/全部通用）；货号可能上千，走 POST body */
     @RequiresPermission("product:price-plan:export")
-    @GetMapping("/export/prices")
-    fun exportPrices(
-        @RequestParam(required = false) osns: List<String>? = null,
-        @RequestParam(required = false) msns: List<String>? = null,
-        @RequestParam(required = false) category: List<String>? = null,
-        @RequestParam(defaultValue = "false") warnOnly: Boolean = false,
-        @RequestParam(required = false) online: Int? = null,
-        @RequestParam(required = false) salesAmountMin: BigDecimal? = null,
-        @RequestParam(required = false) salesAmountMax: BigDecimal? = null,
-        @RequestParam(required = false) styleSalesAmountMin: BigDecimal? = null,
-        @RequestParam(required = false) styleSalesAmountMax: BigDecimal? = null,
-        @RequestParam(required = false) remark: String? = null,
-        @RequestParam(required = false) sortBy: String? = null,
-        @RequestParam(required = false) sortOrder: String? = null,
-        @RequestParam(required = false) priceLevel: Int? = null,
-        @RequestParam(required = false) priceMin: BigDecimal? = null,
-        @RequestParam(required = false) priceMax: BigDecimal? = null,
-        @RequestParam(required = false) warningCodes: List<String>? = null
-    ): ResponseEntity<*> {
+    @PostMapping("/export/prices")
+    fun exportPrices(@RequestBody request: PricesExportRequest): ResponseEntity<*> {
         return try {
             val file = planService.exportPrices(
-                osns, msns, category, warnOnly, online,
-                salesAmountMin, salesAmountMax, styleSalesAmountMin, styleSalesAmountMax,
-                remark, sortBy, sortOrder,
-                priceLevel, priceMin, priceMax, warningCodes,
+                request.osns, request.msns, request.category, request.warnOnly ?: false, request.online,
+                request.salesAmountMin, request.salesAmountMax,
+                request.styleSalesAmountMin, request.styleSalesAmountMax,
+                request.remark, request.sortBy, request.sortOrder,
+                request.priceLevel, request.priceMin, request.priceMax, request.warningCodes,
                 showCostPrice = canCostView(),
                 showFloorPrice = canFloorView()
             )
@@ -340,6 +313,42 @@ class VipPricePlanController(
     }
 
     data class WarningIdsRequest(val ids: List<Long>? = null)
+
+    data class ReportExportRequest(
+        /** prefer=专享价 / enjoy=优享降 / rush=快抢价 */
+        val type: String = "",
+        val level: Int = 3,
+        val subLevel: Int? = null,
+        val osns: List<String>? = null,
+        val msns: List<String>? = null,
+        val category: List<String>? = null,
+        val warnOnly: Boolean? = false,
+        val online: Int? = null,
+        val salesAmountMin: BigDecimal? = null,
+        val salesAmountMax: BigDecimal? = null,
+        val styleSalesAmountMin: BigDecimal? = null,
+        val styleSalesAmountMax: BigDecimal? = null,
+        val remark: String? = null
+    )
+
+    data class PricesExportRequest(
+        val osns: List<String>? = null,
+        val msns: List<String>? = null,
+        val category: List<String>? = null,
+        val warnOnly: Boolean? = false,
+        val online: Int? = null,
+        val salesAmountMin: BigDecimal? = null,
+        val salesAmountMax: BigDecimal? = null,
+        val styleSalesAmountMin: BigDecimal? = null,
+        val styleSalesAmountMax: BigDecimal? = null,
+        val remark: String? = null,
+        val sortBy: String? = null,
+        val sortOrder: String? = null,
+        val priceLevel: Int? = null,
+        val priceMin: BigDecimal? = null,
+        val priceMax: BigDecimal? = null,
+        val warningCodes: List<String>? = null
+    )
 
     /**
      * 一键重建警示：勾选行（scope=selected + msns）或当前筛选结果（scope=filtered + 筛选条件）

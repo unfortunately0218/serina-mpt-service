@@ -74,28 +74,16 @@ class StockoutForecastController(
         }
     }
 
-    /** 导出明细 xlsx：只含已断货 / 即将断货，可售正常与已忽略（未考核）款式不参与导出 */
+    /** 导出明细 xlsx：只含已断货 / 即将断货，可售正常与已忽略（未考核）款式不参与导出；批量款号/货号可能很多，走 POST body */
     @RequiresPermission("inventory:stockout-forecast:view")
-    @GetMapping("/export")
-    fun export(
-        @RequestParam(defaultValue = "7") windowDays: Int,
-        @RequestParam(required = false) keyword: String? = null,
-        @RequestParam(required = false) osn: List<String>? = null,
-        @RequestParam(required = false) msn: List<String>? = null,
-        @RequestParam(required = false) category: String? = null,
-        @RequestParam(required = false) warehouse: String? = null,
-        @RequestParam(required = false) remark: String? = null,
-        @RequestParam(required = false) supplier: List<String>? = null,
-        @RequestParam(required = false) supplierCode: List<String>? = null,
-        @RequestParam(required = false) salesTier: List<String>? = null,
-        @RequestParam(required = false) clearance: Boolean? = null,
-        @RequestParam(required = false) tags: List<String>? = null,
-        @RequestParam(required = false) arrival: List<String>? = null
-    ): ResponseEntity<*> {
+    @PostMapping("/export")
+    fun export(@RequestBody request: StockoutExportRequest): ResponseEntity<*> {
         return try {
             val file = forecastService.export(
-                windowDays, keyword, osn, msn, category, warehouse, remark,
-                supplier, supplierCode, salesTier, clearance, tags, arrival
+                request.windowDays, request.keyword, request.osn, request.msn, request.category,
+                request.warehouse, request.remark,
+                request.supplier, request.supplierCode, request.salesTier, request.clearance,
+                request.tags, request.arrival
             )
             val encoded = URLEncoder.encode(file.fileName, StandardCharsets.UTF_8)
                 .replace("+", "%20")
@@ -237,6 +225,24 @@ class StockoutForecastController(
             principal?.toString() ?: "system"
         }
     }
+
+    data class StockoutExportRequest(
+        val windowDays: Int = 7,
+        val keyword: String? = null,
+        /** 款号批量搜索：逐项模糊匹配 */
+        val osn: List<String>? = null,
+        /** 货号批量搜索：逐项模糊匹配 */
+        val msn: List<String>? = null,
+        val category: String? = null,
+        val warehouse: String? = null,
+        val remark: String? = null,
+        val supplier: List<String>? = null,
+        val supplierCode: List<String>? = null,
+        val salesTier: List<String>? = null,
+        val clearance: Boolean? = null,
+        val tags: List<String>? = null,
+        val arrival: List<String>? = null
+    )
 
     @RequiresPermission("inventory:stockout-forecast:view")
     @GetMapping("/dashboard")

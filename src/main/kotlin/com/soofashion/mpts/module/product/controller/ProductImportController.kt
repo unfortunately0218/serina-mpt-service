@@ -32,38 +32,40 @@ class ProductImportController(
     private val asyncImportSubmitService: AsyncImportSubmitService
 ) {
 
-    /** 下载商品 Excel 导入模板（含供应商、补货、成本底价与唯品会字段）；includeFiltered 时连带当前筛选商品预填数据 */
+    /** 下载商品 Excel 导入模板（含供应商、补货、成本底价与唯品会字段）；includeFiltered 时连带当前筛选商品预填数据；批量款号/货号走 POST body */
     @RequiresPermission("product:list:import")
-    @GetMapping("/excel/template")
-    fun excelTemplate(
-        @RequestParam(required = false, defaultValue = "false") includeFiltered: Boolean,
-        @RequestParam(required = false) name: String?,
-        @RequestParam(required = false) osn: List<String>?,
-        @RequestParam(required = false) msn: List<String>?,
-        @RequestParam(required = false) category: List<String>?,
-        @RequestParam(required = false) brandSn: List<String>?,
-        @RequestParam(required = false) supplier: List<String>?,
-        @RequestParam(required = false) supplierCode: List<String>?,
-        @RequestParam(required = false) status: Int?
-    ): ResponseEntity<*> =
+    @PostMapping("/excel/template")
+    fun excelTemplate(@RequestBody request: ExcelTemplateRequest): ResponseEntity<*> =
         templateResponse {
-            val products = if (includeFiltered) {
+            val products = if (request.includeFiltered) {
                 productService.listForExport(
                     ids = null,
-                    name = name,
-                    osn = osn,
-                    msn = msn,
-                    category = category,
-                    brandSn = brandSn,
-                    supplier = supplier,
-                    supplierCode = supplierCode,
-                    status = status
+                    name = request.name,
+                    osn = request.osn,
+                    msn = request.msn,
+                    category = request.category,
+                    brandSn = request.brandSn,
+                    supplier = request.supplier,
+                    supplierCode = request.supplierCode,
+                    status = request.status
                 )
             } else {
                 emptyList()
             }
             productImportService.buildImportTemplate(products, importOptions())
         }
+
+    data class ExcelTemplateRequest(
+        val includeFiltered: Boolean = false,
+        val name: String? = null,
+        val osn: List<String>? = null,
+        val msn: List<String>? = null,
+        val category: List<String>? = null,
+        val brandSn: List<String>? = null,
+        val supplier: List<String>? = null,
+        val supplierCode: List<String>? = null,
+        val status: Int? = null
+    )
 
     /** 下载供应商信息导入模板（款号、供应商、供应商编码） */
     @RequiresPermission("product:list:supplier-edit")
