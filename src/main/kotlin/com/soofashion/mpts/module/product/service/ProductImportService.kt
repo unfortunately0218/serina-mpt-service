@@ -540,6 +540,7 @@ class ProductImportService(
                                 floorPrice = r.floorPrice,
                                 stock = r.stock,
                                 status = r.skuStatus,
+                                replenishable = r.replenishable ?: true,
                                 createTime = LocalDateTime.now(),
                                 creator = "import"
                             )
@@ -559,6 +560,7 @@ class ProductImportService(
                             floorPrice = r.floorPrice ?: existSku.floorPrice,
                             stock = r.stock,
                             status = r.skuStatus,
+                            replenishable = r.replenishable ?: existSku.replenishable,
                             creator = "import"
                         )
                         patch.id = existSku.id

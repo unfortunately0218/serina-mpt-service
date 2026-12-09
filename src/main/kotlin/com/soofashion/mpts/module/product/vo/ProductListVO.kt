@@ -23,6 +23,9 @@ data class ProductListVO(
     /** 整个款的 SKU 聚合状态：0-全部下架，1-全部上架，2-部分上架；无 SKU 时回退商品状态 */
     val skuStatus: Int = 0,
 
+    /** 是否可补：款级可补且全部 SKU 颜色可补才算可补（与筛选口径一致） */
+    val replenishable: Boolean = true,
+
     /** 款内全部货号及 SKU 上架状态（来自 SKU，按货号升序） */
     val msnStatuses: List<MsnStatusVO> = emptyList(),
 

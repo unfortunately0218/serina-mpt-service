@@ -67,6 +67,15 @@ data class JstOrderEntity(
     @TableField("product_amount")
     val productAmount: BigDecimal? = null,
 
+    @TableField("payable_amount")
+    val payableAmount: BigDecimal? = null,
+
+    @TableField("paid_amount")
+    val paidAmount: BigDecimal? = null,
+
+    @TableField("deduction_amount")
+    val deductionAmount: BigDecimal? = null,
+
     @TableField("sub_order_no")
     val subOrderNo: String = "",
 

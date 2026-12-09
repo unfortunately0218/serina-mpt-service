@@ -91,6 +91,7 @@ class AppInitConfig {
         "inventory_stockout_ignore.sql",
         "inventory_stockout_remark.sql",
         "inventory_stockout_replenish.sql",
+        "inventory_in_transit.sql",
         "compass_sku_sales.sql",
         "weather_history_daily.sql",
         "vip_external_sales_detail.sql",
@@ -235,6 +236,28 @@ class AppInitConfig {
                 jdbcTemplate, "vip_price_benchmark", "activity_end_time",
                 "ALTER TABLE vip_price_benchmark ADD COLUMN activity_end_time DATETIME NULL" +
                     " COMMENT '单品活动结束时间' AFTER activity_start_time"
+            )
+            // 聚水潭订单补齐应付/已付/抵扣金额三个维度
+            ensureColumn(
+                jdbcTemplate, "jst_order", "payable_amount",
+                "ALTER TABLE jst_order ADD COLUMN payable_amount DECIMAL(14,2) NULL" +
+                    " COMMENT '应付金额' AFTER product_amount"
+            )
+            ensureColumn(
+                jdbcTemplate, "jst_order", "paid_amount",
+                "ALTER TABLE jst_order ADD COLUMN paid_amount DECIMAL(14,2) NULL" +
+                    " COMMENT '已付金额' AFTER payable_amount"
+            )
+            ensureColumn(
+                jdbcTemplate, "jst_order", "deduction_amount",
+                "ALTER TABLE jst_order ADD COLUMN deduction_amount DECIMAL(14,2) NULL" +
+                    " COMMENT '抵扣金额' AFTER paid_amount"
+            )
+            // 断货预估备注有效期：到期后自动失效，历史备注为 NULL 不过期
+            ensureColumn(
+                jdbcTemplate, "inventory_stockout_remark", "expire_time",
+                "ALTER TABLE inventory_stockout_remark ADD COLUMN expire_time DATETIME NULL" +
+                    " COMMENT '备注有效期，到期后自动失效' AFTER remark"
             )
 
             // 云仓库存唯一键：历史库的 uk_barcode 会让「同条码多分仓」导入直接 Duplicate entry
@@ -2033,7 +2056,10 @@ class AppInitConfig {
                     code = "inventory:stockout-forecast",
                     path = "/inventory/stockout-forecast",
                     children = listOf(
-                        MenuPermissionSeed("查询断货预估", "inventory:stockout-forecast:view", type = 2)
+                        MenuPermissionSeed("查询断货预估", "inventory:stockout-forecast:view", type = 2),
+                        MenuPermissionSeed("授权金山文档", "inventory:stockout-forecast:wps-auth", type = 2),
+                        MenuPermissionSeed("配置补货文档", "inventory:stockout-forecast:wps-doc", type = 2),
+                        MenuPermissionSeed("导入补货在途", "inventory:stockout-forecast:wps-import", type = 2)
                     )
                 )
             )

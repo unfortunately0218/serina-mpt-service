@@ -18,6 +18,7 @@ import com.soofashion.mpts.module.compass.dto.CompassCategoryTrendRow
 import com.soofashion.mpts.module.compass.dto.CompassCategoryTrendPoint
 import com.soofashion.mpts.module.compass.dto.CompassCategoryTrendResponse
 import com.soofashion.mpts.module.compass.dto.CompassSupplierAnalysisResponse
+import com.soofashion.mpts.module.compass.dto.CompassSupplierUnsetMsnRow
 import com.soofashion.mpts.module.compass.dto.CompassOsnMetaRow
 import com.soofashion.mpts.module.compass.dto.CompassNewProductAnalysisResponse
 import com.soofashion.mpts.module.compass.dto.CompassNewProductCategoryItem
@@ -321,6 +322,32 @@ class CompassAnalysisService(
                 prevSupplierFuture?.join().orEmpty()
             )
         )
+    }
+
+    /** 「未设置供应商」货号明细：与供应商汇总同一时间窗与分仓口径 */
+    fun unsetSupplierMsns(
+        days: Int?,
+        startDate: LocalDate?,
+        endDate: LocalDate?,
+        warehouses: List<String>? = null
+    ): List<CompassSupplierUnsetMsnRow> {
+        val range = resolveRange(days, startDate, endDate) ?: return emptyList()
+        val filter = resolveWarehouseFilter(warehouses)
+        val rows = if (!summaryService.isMsnDailyReady()) {
+            mapper.selectUnsetSupplierMsnRows(
+                range.start, range.end, range.useDateIndex, filter.rules, filter.warehouses
+            )
+        } else {
+            summaryMapper.selectUnsetSupplierMsnRows(range.start, range.end, filter.warehouses)
+        }
+        return rows.map { row ->
+            val avgPrice = if (row.salesQty > 0) {
+                row.salesAmount.divide(BigDecimal.valueOf(row.salesQty), 2, RoundingMode.HALF_UP)
+            } else {
+                BigDecimal.ZERO.setScale(2)
+            }
+            row.copy(avgPrice = avgPrice)
+        }
     }
 
     /** 单个三级分类到日销售趋势 */

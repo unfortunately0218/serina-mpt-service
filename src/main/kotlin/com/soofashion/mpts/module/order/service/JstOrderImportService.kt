@@ -116,6 +116,9 @@ class JstOrderImportService(
                         unitPrice = value(values, "商品单价").toDecimal(),
                         storeName = value(values, "门店"),
                         productAmount = value(values, "商品金额").toDecimal(),
+                        payableAmount = value(values, "应付金额").toDecimal(),
+                        paidAmount = value(values, "已付金额").toDecimal(),
+                        deductionAmount = value(values, "抵扣金额").toDecimal(),
                         subOrderNo = subOrderNo,
                         nationalCode = value(values, "国标码"),
                         onlineSubOrderNo = value(values, "线上子订单编号"),
@@ -264,6 +267,9 @@ class JstOrderImportService(
             args.add(row.unitPrice)
             args.add(clip(row.storeName, 128))
             args.add(row.productAmount)
+            args.add(row.payableAmount)
+            args.add(row.paidAmount)
+            args.add(row.deductionAmount)
             args.add(clip(row.subOrderNo, 128))
             args.add(clip(row.nationalCode, 128))
             args.add(clip(row.onlineSubOrderNo, 128))
@@ -376,26 +382,34 @@ class JstOrderImportService(
     companion object {
         private const val BATCH_SIZE = 500
         private const val MAX_ERRORS = 50
-        private const val PLACEHOLDER_COUNT = 28
+        private const val PLACEHOLDER_COUNT = 31
 
+        /** 与聚水潭导出顺序一致的完整模板表头（29 维） */
         val TEMPLATE_HEADERS = listOf(
+            "内部订单号", "线上订单号", "店铺编号", "店铺名称", "店铺简称", "下单时间",
+            "买家帐号", "状态", "应付金额", "平台站点", "付款日期", "已付金额", "抵扣金额",
+            "款号", "发货日期", "商品编码", "数量", "商品单价", "门店", "商品金额",
+            "子订单编号", "国标码", "线上子订单编号", "供应商", "原始线上订单号", "品牌",
+            "商品名称", "颜色及规格", "原价"
+        )
+
+        /** 必需列保持历史 26 维，缺金额列的旧文件仍可导入 */
+        private val REQUIRED_HEADERS = listOf(
             "内部订单号", "线上订单号", "店铺编号", "店铺名称", "店铺简称", "下单时间",
             "买家帐号", "状态", "平台站点", "付款日期", "款号", "发货日期",
             "商品编码", "数量", "商品单价", "门店", "商品金额", "子订单编号",
             "国标码", "线上子订单编号", "供应商", "原始线上订单号", "品牌",
             "商品名称", "颜色及规格", "原价"
         )
-        private val REQUIRED_HEADERS = TEMPLATE_HEADERS
         private val TEMPLATE_WIDTHS = intArrayOf(
-            20, 24, 14, 22, 16, 20, 18, 12, 14, 20, 16, 20,
-            20, 10, 14, 16, 14, 24, 18, 22, 20, 24, 16,
-            40, 28, 14
+            20, 24, 14, 22, 16, 20, 18, 12, 12, 14, 20, 12, 12, 16, 20,
+            20, 10, 14, 16, 14, 24, 18, 22, 20, 24, 16, 40, 28, 14
         )
         private val TEMPLATE_NOTES = listOf(
             "行粒度" to "一行代表一个子订单商品行，请保持原始表头与列顺序。",
             "唯一键" to "子订单编号必须填写且唯一；重复导入同一子订单会更新原记录。",
             "日期格式" to "下单时间、付款日期、发货日期建议使用 yyyy-MM-dd HH:mm:ss。",
-            "数值格式" to "数量、商品单价、商品金额、原价请填写数字，不要带货币符号。"
+            "数值格式" to "数量、商品单价、商品金额、应付金额、已付金额、抵扣金额、原价请填写数字，不要带货币符号。"
         )
         private val DATE_TIME_PATTERNS = listOf(
             "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd HH:mm",
@@ -408,7 +422,8 @@ class JstOrderImportService(
         private val UPSERT_COLUMNS = """
             internal_order_no, online_order_no, shop_code, shop_name, shop_short_name,
             order_time, buyer_account, status, platform_site, payment_time, osn, ship_time,
-            product_code, quantity, unit_price, store_name, product_amount, sub_order_no,
+            product_code, quantity, unit_price, store_name, product_amount,
+            payable_amount, paid_amount, deduction_amount, sub_order_no,
             national_code, online_sub_order_no, supplier, original_online_order_no, brand,
             product_name, color_spec, original_price, create_time, update_time
         """.trimIndent().replace("\n", " ")
@@ -431,6 +446,9 @@ class JstOrderImportService(
             unit_price = VALUES(unit_price),
             store_name = VALUES(store_name),
             product_amount = VALUES(product_amount),
+            payable_amount = VALUES(payable_amount),
+            paid_amount = VALUES(paid_amount),
+            deduction_amount = VALUES(deduction_amount),
             national_code = VALUES(national_code),
             online_sub_order_no = VALUES(online_sub_order_no),
             supplier = VALUES(supplier),

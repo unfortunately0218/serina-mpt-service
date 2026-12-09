@@ -89,7 +89,7 @@ interface StockoutForecastMapper {
     /** 订单条码对应的货号/款号主数据，用于条码到货号归属 */
     @Select(
         """
-        SELECT barcode, msn, osn FROM product_sku
+        SELECT barcode, msn, osn, COALESCE(size, '') AS size FROM product_sku
         WHERE barcode IS NOT NULL AND barcode <> '' AND msn IS NOT NULL AND msn <> ''
         """
     )

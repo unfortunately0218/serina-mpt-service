@@ -5,9 +5,12 @@ import com.soofashion.mpts.module.inventory.dao.StockoutForecastMapper
 import com.soofashion.mpts.module.inventory.dto.BarcodeStockRow
 import com.soofashion.mpts.module.inventory.dto.BoxStockRow
 import com.soofashion.mpts.module.inventory.dto.BranchStockRow
+import com.soofashion.mpts.module.inventory.dto.InTransitRow
+import com.soofashion.mpts.module.inventory.dto.InTransitSaveRequest
 import com.soofashion.mpts.module.inventory.dto.JstBarcodeSalesRow
 import com.soofashion.mpts.module.inventory.dto.MsnSalesRow
 import com.soofashion.mpts.module.inventory.dto.ProductBarcodeRow
+import com.soofashion.mpts.module.inventory.dto.StockoutBarcodeAlert
 import com.soofashion.mpts.module.inventory.dto.StockoutBarcodeRow
 import com.soofashion.mpts.module.inventory.dto.StockoutBarcodeView
 import com.soofashion.mpts.module.inventory.dto.StockoutDashboard
@@ -18,6 +21,10 @@ import com.soofashion.mpts.module.inventory.dto.StockoutMsnRow
 import com.soofashion.mpts.module.inventory.dto.StockoutPlatformSales
 import com.soofashion.mpts.module.inventory.dto.SupplierStockRow
 import com.soofashion.mpts.module.inventory.dto.WarehouseOption
+import com.soofashion.mpts.module.wps.dto.InTransitArrivalOption
+import com.soofashion.mpts.module.product.service.ProductClearanceService
+import com.soofashion.mpts.module.product.service.ProductLockService
+import com.soofashion.mpts.module.product.service.ProductSalesTierService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -60,7 +67,10 @@ class StockoutForecastService(
     private val mapper: StockoutForecastMapper,
     private val warehousePrefixMapper: WarehousePrefixConfigMapper,
     private val jdbcTemplate: JdbcTemplate,
-    private val cache: StockoutForecastCache
+    private val cache: StockoutForecastCache,
+    private val productSalesTierService: ProductSalesTierService,
+    private val productLockService: ProductLockService,
+    private val productClearanceService: ProductClearanceService
 ) {
 
     companion object {
@@ -72,6 +82,9 @@ class StockoutForecastService(
         const val VIP_PREFIX = "VIP:"
         const val DEFAULT_LEAD_TIME_DAYS = 10
         const val UNKNOWN_SUPPLIER = "未设置供应商"
+
+        /** 供应商筛选的「未设置」哨兵值 */
+        const val FILTER_NONE = "NONE"
 
         /** 预估结果缓存：导入后主动失效，TTL 仅兜底外部改库 */
         private const val BUILT_TTL_MS = 60_000L
@@ -110,10 +123,14 @@ class StockoutForecastService(
         var mainStock: Int = 0,
         var purchaseStock: Int = 0,
         var tmallStock: Int = 0,
-        var cloudStock: Int = 0
+        var cloudStock: Int = 0,
+        /** 补货在途（金山文档导入，按所选回货时间过滤） */
+        var inTransitQty: Int = 0
     ) {
         val boxStock: Int get() = mainStock + purchaseStock + tmallStock
         val total: Int get() = boxStock + cloudStock
+        /** 可售库存 = 物理库存 + 在途 */
+        val available: Int get() = total + inTransitQty
     }
 
     /** 销量明细维度：平台站点 + 店铺（唯品会、爱库存不区店铺） */
@@ -129,10 +146,22 @@ class StockoutForecastService(
         val byPlatform: MutableMap<PlatformShop, Long> = LinkedHashMap()
     )
 
+    /** 货号备注与有效期；有效期已过滤，仅保留未过期记录 */
+    private data class RemarkInfo(
+        val remark: String,
+        val expireAt: LocalDateTime?
+    )
+
     private data class BuiltForecast(
         val scope: VipScope,
         val rows: List<StockoutMsnRow>,
         val cellsByMsn: Map<String, Map<String, StockCell>>,
+        /** 货号 → 条码 → 窗口销量 */
+        val salesByMsnBarcode: Map<String, Map<String, Long>>,
+        /** 条码 → 尺码 */
+        val sizeByBarcode: Map<String, String>,
+        /** 货号 → 全量条码预警（含正常条码，供明细弹窗使用） */
+        val alertsByMsn: Map<String, List<StockoutBarcodeAlert>>,
         val excludedNoSalesCount: Int,
         val statStart: LocalDate?,
         val statEnd: LocalDate?,
@@ -219,20 +248,27 @@ class StockoutForecastService(
         sortBy: String?,
         sortOrder: String?,
         warehouse: String?,
-        remarkKeyword: String? = null
+        remarkKeyword: String? = null,
+        supplier: List<String>? = null,
+        supplierCode: List<String>? = null,
+        salesTier: List<String>? = null,
+        clearance: Boolean? = null,
+        tags: List<String>? = null,
+        arrival: List<String>? = null
     ): StockoutForecastPage {
         val window = validateWindow(windowDays)
         val rules = loadVipRules()
         val scope = parseScope(warehouse, rules)
-        val built = built(window, scope, rules)
+        val built = built(window, scope, rules, parseArrivalDates(arrival))
         val statusFilter = status?.trim()?.takeIf {
             it == OUT_OF_STOCK || it == LOW_STOCK || it == NORMAL || it == IGNORED
         }
         val ignoredOsns = ignoredOsns()
         val remarkByMsn = remarkMap(built.rows.map { it.msn })
         // 补货属性（可补 / 起订量 / 货期）直接取商品库最新值：在此页改完立即生效，不受预估缓存影响
-        val productByOsn = productReplenishMap()
+        val productByOsn = productInfoMap()
         val overrideByOsn = replenishOverrideMap()
+        val supplierByMsn = dimensions().supplierByMsn
 
         val allRows = built.rows
             .map { row ->
@@ -241,21 +277,45 @@ class StockoutForecastService(
                 val leadTimeDays = override?.leadTimeDays
                     ?: product?.leadTimeDays
                     ?: row.leadTimeDays
+                val replenishable = override?.replenishable ?: product?.replenishable ?: true
+                val moq = product?.replenishMoq ?: 0
+                val alerts = applySuggestions(
+                    barcodeAlerts(row.msn, built, window, leadTimeDays),
+                    leadTimeDays,
+                    moq,
+                    replenishable
+                )
+                val remark = remarkByMsn[row.msn]
                 row.copy(
                     ignored = row.osn.isNotBlank() && row.osn in ignoredOsns,
-                    remark = remarkByMsn[row.msn].orEmpty(),
+                    remark = remark?.remark.orEmpty(),
+                    remarkExpireAt = remark?.expireAt,
                     leadTimeDays = leadTimeDays,
-                    status = stockoutStatus(row.totalStock, row.sellableDays, leadTimeDays),
-                    replenishable = override?.replenishable ?: product?.replenishable ?: true,
-                    replenishMoq = product?.replenishMoq ?: 0,
+                    supplier = product?.supplier?.takeIf { it.isNotBlank() }
+                        ?: supplierByMsn[row.msn].orEmpty(),
+                    supplierCode = product?.supplierCode.orEmpty(),
+                    tags = product?.tags ?: emptyList(),
+                    productTags = product?.tags ?: emptyList(),
+                    barcodeCount = alerts.size,
+                    outOfStockBarcodeCount = alerts.count { it.status == OUT_OF_STOCK },
+                    barcodeAlerts = alerts.filter { it.status != NORMAL },
+                    status = alertsSeverity(alerts),
+                    replenishable = replenishable,
+                    replenishMoq = moq,
+                    suggestQty = alerts.sumOf { it.suggestQty },
                     productId = product?.productId
                 )
             }
-        val predicate = rowPredicate(keyword, osn, msn, category, remarkKeyword)
+        val predicate = rowPredicate(
+            keyword, osn, msn, category, remarkKeyword,
+            supplier, supplierCode, salesTier, clearance, tags
+        )
+        // 清仓 / 独占 / 保留 / 分层信息参与筛选，需要在分页前补齐
+        val catalogRows = attachCatalogTags(allRows)
         // 三级品类选项取当前分仓的全量货号，不随已选条件收缩，保证多选可持续追加
-        val categories = allRows.map { it.categoryName }.distinct().sorted()
+        val categories = catalogRows.map { it.categoryName }.distinct().sorted()
 
-        val matched = allRows.filter(predicate)
+        val matched = catalogRows.filter(predicate)
         val active = matched.filter { !it.ignored }
         val ignoredRows = matched.filter { it.ignored }
 
@@ -283,6 +343,8 @@ class StockoutForecastService(
             "osn" -> compareBy { it.osn }
             "leadTimeDays" -> compareBy { it.leadTimeDays }
             "replenishMoq" -> compareBy { it.replenishMoq }
+            "suggestQty" -> compareBy { it.suggestQty }
+            "inTransitQty" -> compareBy { it.inTransitQty }
             else -> compareBy { it.sellableDays }
         }.thenBy { it.totalStock }
         val sorted = if (sortOrder.equals("desc", ignoreCase = true)) {
@@ -324,17 +386,56 @@ class StockoutForecastService(
         osn: List<String>?,
         msn: List<String>?,
         category: String?,
-        warehouse: String?
+        warehouse: String?,
+        remarkKeyword: String? = null,
+        supplier: List<String>? = null,
+        supplierCode: List<String>? = null,
+        salesTier: List<String>? = null,
+        clearance: Boolean? = null,
+        tags: List<String>? = null,
+        arrival: List<String>? = null
     ): StockoutForecastExportFile {
         val window = validateWindow(windowDays)
         val rules = loadVipRules()
         val scope = parseScope(warehouse, rules)
-        val built = built(window, scope, rules)
+        val built = built(window, scope, rules, parseArrivalDates(arrival))
         val ignoredOsns = ignoredOsns()
-        val predicate = rowPredicate(keyword, osn, msn, category)
+        val predicate = rowPredicate(
+            keyword, osn, msn, category, remarkKeyword,
+            supplier, supplierCode, salesTier, clearance, tags
+        )
+        val productByOsn = productInfoMap()
+        val overrideByOsn = replenishOverrideMap()
         val rows = built.rows
-            .filter(predicate)
             .filter { it.osn.isBlank() || it.osn !in ignoredOsns }
+            .map { row ->
+                val product = productByOsn[row.osn]
+                val override = overrideByOsn[row.osn]
+                val leadTimeDays = override?.leadTimeDays ?: product?.leadTimeDays ?: row.leadTimeDays
+                val replenishable = override?.replenishable ?: product?.replenishable ?: true
+                val alerts = applySuggestions(
+                    barcodeAlerts(row.msn, built, window, leadTimeDays),
+                    leadTimeDays,
+                    product?.replenishMoq ?: 0,
+                    replenishable
+                )
+                row.copy(
+                    leadTimeDays = leadTimeDays,
+                    supplier = product?.supplier.orEmpty(),
+                    supplierCode = product?.supplierCode.orEmpty(),
+                    tags = product?.tags ?: emptyList(),
+                    productTags = product?.tags ?: emptyList(),
+                    barcodeCount = alerts.size,
+                    outOfStockBarcodeCount = alerts.count { it.status == OUT_OF_STOCK },
+                    barcodeAlerts = alerts.filter { it.status != NORMAL },
+                    status = alertsSeverity(alerts),
+                    replenishable = replenishable,
+                    replenishMoq = product?.replenishMoq ?: 0,
+                    suggestQty = alerts.sumOf { it.suggestQty }
+                )
+            }
+            .let { attachCatalogTags(it) }
+            .filter(predicate)
             .filter { it.status != NORMAL }
             .sortedWith(compareBy<StockoutMsnRow>({ it.status != OUT_OF_STOCK }, { it.sellableDays }, { it.totalStock }))
         val content = buildWorkbook(window, scope, built, rows)
@@ -416,9 +517,9 @@ class StockoutForecastService(
             }
 
             val headers = listOf(
-                "货号", "款号", "商品名称", "三级品类", "分仓",
-                "总库存", "主仓", "进货仓", "天猫仓", "云仓", "条码数", "断货条码数",
-                "窗口销量", "日均销量", "可售天数", "货期(天)", "状态", "销量明细"
+                "货号", "款号", "商品名称", "三级品类", "供应商", "供应商编码", "标签", "分仓",
+                "总库存", "主仓", "进货仓", "天猫仓", "云仓", "在途", "条码数", "断货条码数", "条码预警",
+                "窗口销量", "日均销量", "可售天数", "货期(天)", "建议补货", "状态", "销量明细"
             )
             val lastCol = headers.size - 1
 
@@ -485,18 +586,24 @@ class StockoutForecastService(
                 text(row.osn)
                 text(row.productName)
                 text(row.categoryName)
+                text(row.supplier)
+                text(row.supplierCode)
+                text(row.tags.joinToString("、"))
                 text(row.warehouseName)
                 number(row.totalStock)
                 number(row.mainStock)
                 number(row.purchaseStock)
                 number(row.tmallStock)
                 number(row.cloudStock)
+                number(row.inTransitQty)
                 number(row.barcodeCount)
                 number(row.outOfStockBarcodeCount)
+                text(barcodeAlertText(row))
                 number(row.salesQty.toInt())
                 decimal(row.dailySales)
                 decimal(row.sellableDays)
                 number(row.leadTimeDays)
+                number(row.suggestQty)
                 text(statusLabel(row.status))
                 text(
                     row.platformSales.joinToString("\n") { sale ->
@@ -507,7 +614,11 @@ class StockoutForecastService(
                 )
             }
 
-            val widths = intArrayOf(16, 14, 46, 18, 16, 10, 10, 10, 10, 10, 9, 11, 10, 10, 10, 10, 11, 46)
+            val widths = intArrayOf(
+                16, 14, 46, 18, 18, 14, 28, 16,
+                10, 10, 10, 10, 10, 9, 9, 11, 34,
+                10, 10, 10, 10, 10, 11, 46
+            )
             widths.forEachIndexed { index, width -> sheet.setColumnWidth(index, width * 256) }
             if (rows.isNotEmpty()) {
                 sheet.setAutoFilter(CellRangeAddress(2, rows.size + 2, 0, lastCol))
@@ -552,29 +663,35 @@ class StockoutForecastService(
             .filter { it.isNotEmpty() }
             .toSet()
 
-    /** 货号 → 备注，一次性载入当前列表涉及的货号，避免逐行查库 */
-    private fun remarkMap(msns: List<String>): Map<String, String> {
+    /** 货号 → 备注，一次性载入当前列表涉及的货号，已过期的备注不返回（自动过期） */
+    private fun remarkMap(msns: List<String>): Map<String, RemarkInfo> {
         val targets = msns.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (targets.isEmpty()) return emptyMap()
-        val result = HashMap<String, String>(targets.size)
+        val result = HashMap<String, RemarkInfo>(targets.size)
         targets.chunked(500).forEach { chunk ->
             val placeholders = chunk.joinToString(",") { "?" }
             jdbcTemplate.query(
-                "SELECT msn, remark FROM inventory_stockout_remark WHERE msn IN ($placeholders)",
-                { rs, _ -> rs.getString(1) to rs.getString(2).orEmpty() },
+                "SELECT msn, remark, expire_time FROM inventory_stockout_remark " +
+                    "WHERE msn IN ($placeholders) " +
+                    "AND (expire_time IS NULL OR expire_time > NOW())",
+                { rs, _ ->
+                    val expireAt = rs.getTimestamp("expire_time")?.toLocalDateTime()
+                    Triple(rs.getString("msn"), rs.getString("remark").orEmpty(), expireAt)
+                },
                 *chunk.toTypedArray()
-            ).forEach { (msn, remark) ->
-                if (remark.isNotBlank()) result[msn.trim()] = remark
+            ).forEach { (msn, remark, expireAt) ->
+                if (remark.isNotBlank()) result[msn.trim()] = RemarkInfo(remark, expireAt)
             }
         }
         return result
     }
 
     /**
-     * 保存货号备注；备注传空即删除该货号备注。
+     * 保存货号备注；备注传空即删除该货号备注，同时清除有效期。
+     * expireAt 传 yyyy-MM-dd，缺省按 15 天后过期；到期后备注不再展示。
      * 返回 1 表示已保存/更新，0 表示已清空。
      */
-    fun setRemark(msn: String, remark: String): Int {
+    fun setRemark(msn: String, remark: String, expireAt: String? = null): Int {
         val target = msn.trim()
         if (target.isEmpty()) throw IllegalArgumentException("货号不能为空")
         val text = remark.trim()
@@ -583,34 +700,249 @@ class StockoutForecastService(
             return 0
         }
         if (text.length > 500) throw IllegalArgumentException("备注最多 500 字")
+        val expireTime = parseRemarkExpire(expireAt)
         jdbcTemplate.update(
-            "INSERT INTO inventory_stockout_remark (msn, remark) VALUES (?, ?) " +
-                "ON DUPLICATE KEY UPDATE remark = VALUES(remark), update_time = NOW()",
+            "INSERT INTO inventory_stockout_remark (msn, remark, expire_time) VALUES (?, ?, ?) " +
+                "ON DUPLICATE KEY UPDATE remark = VALUES(remark), expire_time = VALUES(expire_time), " +
+                "update_time = NOW()",
             target,
-            text
+            text,
+            expireTime
         )
         return 1
     }
 
-    /** 款号 → 商品库补货属性（可补 / 起订量 / 货期），货期改了立即重算断货状态 */
-    private fun productReplenishMap(): Map<String, ProductReplenishInfo> =
+    /** 备注有效期：按天结束时间（23:59:59），缺省 15 天 */
+    private fun parseRemarkExpire(expireAt: String?): LocalDateTime {
+        val date = expireAt?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let {
+                runCatching { LocalDate.parse(it) }
+                    .getOrElse { throw IllegalArgumentException("备注有效期格式应为 yyyy-MM-dd") }
+            }
+            ?: LocalDate.now().plusDays(15)
+        if (date < LocalDate.now()) throw IllegalArgumentException("备注有效期不能早于今天")
+        return date.atTime(23, 59, 59)
+    }
+
+    /** 款号 → 商品库资料（补货属性 / 供应商 / 商品标签），货期改了立即重算断货状态 */
+    private fun productInfoMap(): Map<String, ProductReplenishInfo> =
         jdbcTemplate.query(
-            "SELECT id, osn, replenishable, replenish_moq, lead_time_days FROM product " +
-                "WHERE osn IS NOT NULL AND osn <> ''"
+            "SELECT id, osn, replenishable, replenish_moq, lead_time_days, supplier, supplier_code, tags " +
+                "FROM product WHERE osn IS NOT NULL AND osn <> ''"
         ) { rs, _ ->
             val osn = rs.getString("osn").trim()
             osn to ProductReplenishInfo(
                 productId = rs.getLong("id"),
                 replenishable = rs.getBoolean("replenishable"),
                 replenishMoq = rs.getInt("replenish_moq"),
-                leadTimeDays = rs.getInt("lead_time_days")
+                leadTimeDays = rs.getInt("lead_time_days"),
+                supplier = rs.getString("supplier").orEmpty(),
+                supplierCode = rs.getString("supplier_code").orEmpty(),
+                tags = parseProductTags(rs.getString("tags"))
             )
         }.toMap()
 
-    private fun stockoutStatus(totalStock: Int, sellableDays: BigDecimal, leadTimeDays: Int): String = when {
-        totalStock <= 0 -> OUT_OF_STOCK
-        sellableDays <= leadTimeDays.toBigDecimal() -> LOW_STOCK
+    /** product.tags 存 JSON 数组，异常内容按逗号兜底 */
+    private fun parseProductTags(raw: String?): List<String> {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty() || text == "[]") return emptyList()
+        val quoted = Regex("\"([^\"]*)\"").findAll(text)
+            .map { it.groupValues[1].trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        if (quoted.isNotEmpty()) return quoted
+        return text.trim('[', ']').split(",")
+            .map { it.trim().trim('"') }
+            .filter { it.isNotEmpty() }
+    }
+
+    /**
+     * 条码维度预警：库存与销量都按条码自身计算。
+     * 库存为 0 即已断货；有销量且可售天数不超过货期即即将断货。
+     * 条码集合取「库存条码 ∪ 订单条码」，卖出但无库存的条码也会判为已断货。
+     */
+    private fun computeBarcodeAlerts(
+        msn: String,
+        cellsByMsn: Map<String, Map<String, StockCell>>,
+        salesByMsnBarcode: Map<String, Map<String, Long>>,
+        sizeByBarcode: Map<String, String>,
+        windowDays: Int,
+        leadTimeDays: Int
+    ): List<StockoutBarcodeAlert> {
+        val cells = cellsByMsn[msn].orEmpty()
+        val sales = salesByMsnBarcode[msn].orEmpty()
+        if (cells.isEmpty() && sales.isEmpty()) return emptyList()
+        val barcodes = LinkedHashSet<String>(cells.size + sales.size)
+        barcodes.addAll(cells.keys)
+        barcodes.addAll(sales.keys)
+        val window = windowDays.toBigDecimal()
+        val lead = leadTimeDays.toBigDecimal()
+        return barcodes.map { barcode ->
+            val cell = cells[barcode]
+            val stock = cell?.total ?: 0
+            val inTransit = cell?.inTransitQty ?: 0
+            // 断货判断与可售天数按「物理库存 + 在途」计算，展示的库存仍为物理库存
+            val available = stock + inTransit
+            val qty = sales[barcode] ?: 0L
+            val daily = qty.toBigDecimal().divide(window, 3, RoundingMode.HALF_UP)
+            val sellable = if (daily > BigDecimal.ZERO) {
+                available.toBigDecimal().divide(daily, 2, RoundingMode.HALF_UP)
+            } else {
+                BigDecimal.ZERO
+            }
+            val status = when {
+                available <= 0 -> OUT_OF_STOCK
+                qty > 0 && sellable <= lead -> LOW_STOCK
+                else -> NORMAL
+            }
+            StockoutBarcodeAlert(
+                barcode = barcode,
+                size = sizeByBarcode[barcode].orEmpty(),
+                totalStock = stock,
+                inTransitQty = inTransit,
+                salesQty = qty,
+                dailySales = daily,
+                sellableDays = sellable,
+                status = status
+            )
+        }.sortedWith(
+            compareBy<StockoutBarcodeAlert>(
+                { when (it.status) { OUT_OF_STOCK -> 0; LOW_STOCK -> 1; else -> 2 } },
+                { it.size.ifBlank { it.barcode } }
+            )
+        )
+    }
+
+    private fun barcodeAlerts(
+        msn: String,
+        built: BuiltForecast,
+        windowDays: Int,
+        leadTimeDays: Int
+    ): List<StockoutBarcodeAlert> = computeBarcodeAlerts(
+        msn,
+        built.cellsByMsn,
+        built.salesByMsnBarcode,
+        built.sizeByBarcode,
+        windowDays,
+        leadTimeDays
+    )
+
+    /**
+     * 建议补货数量：先按条码「货期日均需求 − 当前库存」得到可售差值，
+     * 款合计低于起订量时抬升到起订量，抬升部分按条码窗口销量占比分摊（最大余数法取整）。
+     * 款不可补时建议补货全部为 0。
+     */
+    private fun applySuggestions(
+        alerts: List<StockoutBarcodeAlert>,
+        leadTimeDays: Int,
+        moq: Int,
+        replenishable: Boolean
+    ): List<StockoutBarcodeAlert> {
+        if (alerts.isEmpty()) return alerts
+        if (!replenishable) return alerts.map { it.copy(suggestQty = 0) }
+        val lead = leadTimeDays.coerceAtLeast(0).toBigDecimal()
+        val gaps = alerts.map { alert ->
+            val need = alert.dailySales.multiply(lead).setScale(0, RoundingMode.CEILING).toInt()
+            (need - alert.totalStock - alert.inTransitQty).coerceAtLeast(0)
+        }
+        val rawTotal = gaps.sum()
+        if (rawTotal <= 0) return alerts.map { it.copy(suggestQty = 0) }
+        val targetTotal = if (moq > 0) maxOf(rawTotal, moq) else rawTotal
+        val extraByBarcode = if (targetTotal > rawTotal) {
+            distributeExtra(alerts, gaps, targetTotal - rawTotal)
+        } else {
+            IntArray(alerts.size)
+        }
+        return alerts.mapIndexed { index, alert ->
+            alert.copy(suggestQty = gaps[index] + extraByBarcode[index])
+        }
+    }
+
+    /** 起订量抬升部分按条码销量占比分摊；全部无销量时按缺口占比，再退化为均分 */
+    private fun distributeExtra(
+        alerts: List<StockoutBarcodeAlert>,
+        gaps: List<Int>,
+        extra: Int
+    ): IntArray {
+        val salesWeights = alerts.map { it.salesQty.toDouble() }
+        val weights = when {
+            salesWeights.sum() > 0.0 -> salesWeights
+            gaps.sum() > 0 -> gaps.map { it.toDouble() }
+            else -> List(alerts.size) { 1.0 }
+        }
+        val totalWeight = weights.sum()
+        val exact = weights.map { it / totalWeight * extra }
+        val result = exact.map { it.toInt() }.toMutableList()
+        var remain = extra - result.sum()
+        if (remain > 0) {
+            val order = exact.indices.sortedByDescending { exact[it] - result[it] }
+            var cursor = 0
+            while (remain > 0) {
+                result[order[cursor % order.size]] += 1
+                cursor += 1
+                remain -= 1
+            }
+        }
+        return result.toIntArray()
+    }
+
+    /** 行状态取条码中最严重的一个 */
+    private fun alertsSeverity(alerts: List<StockoutBarcodeAlert>): String = when {
+        alerts.any { it.status == OUT_OF_STOCK } -> OUT_OF_STOCK
+        alerts.any { it.status == LOW_STOCK } -> LOW_STOCK
         else -> NORMAL
+    }
+
+    /** 「S码、M码已断货；L码即将断货」：按尺码归组，尺码缺失时回退条码 */
+    private fun barcodeAlertText(row: StockoutMsnRow): String {
+        fun labelOf(alert: StockoutBarcodeAlert): String {
+            if (alert.size.isBlank()) return "条码 ${alert.barcode}"
+            val size = alert.size.removeSuffix("码")
+            return "${size}码"
+        }
+        fun labels(status: String) = row.barcodeAlerts
+            .filter { it.status == status }
+            .map(::labelOf)
+            .distinct()
+            .joinToString("、")
+        val parts = mutableListOf<String>()
+        val out = labels(OUT_OF_STOCK)
+        if (out.isNotEmpty()) parts += "${out}已断货"
+        val low = labels(LOW_STOCK)
+        if (low.isNotEmpty()) parts += "${low}即将断货"
+        return parts.joinToString("；")
+    }
+
+    /** 商品列表同款标签：清仓 → 独占 → 保留 → 销售分层 → 附加分层 → 商品标签 */
+    private fun attachCatalogTags(rows: List<StockoutMsnRow>): List<StockoutMsnRow> {
+        if (rows.isEmpty()) return rows
+        val osns = rows.map { it.osn }.filter { it.isNotBlank() }.distinct()
+        if (osns.isEmpty()) return rows
+        val tiers = productSalesTierService.mapByOsns(osns)
+        val locks = productLockService.mapByOsns(osns)
+        val clearances = productClearanceService.startedPlanNames(osns)
+        return rows.map { row ->
+            val tier = tiers[row.osn]
+            val clearance = clearances[row.osn]?.takeIf { it.isNotBlank() }
+            val lock = locks[row.osn]
+            val tags = mutableListOf<String>()
+            clearance?.let { tags += "清仓款+$it" }
+            lock?.exclusive?.let { tags += "独占·${it.platform}" }
+            lock?.reserved?.forEach { tags += "保留·${it.platform}" }
+            if (tier != null) {
+                if (tier.tier > 0 && tier.tierName.isNotBlank()) tags += tier.tierName
+                tags += tier.tags
+            }
+            row.copy(
+                tags = (tags + row.tags).distinct(),
+                salesTier = tier?.tier ?: 0,
+                salesTierName = tier?.tierName.orEmpty(),
+                salesTierTags = tier?.tags ?: emptyList(),
+                clearancePlanName = clearance,
+                exclusivePlatform = lock?.exclusive?.platform,
+                reservedPlatforms = lock?.reserved?.map { it.platform } ?: emptyList()
+            )
+        }
     }
 
     /** 款号 → 断货预估页的人工补货覆盖（商品库没有的款走这张表） */
@@ -669,42 +1001,61 @@ class StockoutForecastService(
 
     fun barcodes(
         msn: String,        windowDays: Int,
-        warehouse: String?
+        warehouse: String?,
+        arrival: List<String>? = null
     ): StockoutBarcodeView {
         val window = validateWindow(windowDays)
         val rules = loadVipRules()
-        val built = built(window, parseScope(ALL, rules), rules)
+        val built = built(window, parseScope(ALL, rules), rules, parseArrivalDates(arrival))
         val target = msn.trim()
         if (target.isEmpty()) throw IllegalArgumentException("货号不能为空")
         val row = built.rows.firstOrNull { it.msn == target }
             ?: throw IllegalArgumentException("货号 $target 在近 ${window} 天内无有效订单，不参与预估")
         val cells = built.cellsByMsn[target] ?: emptyMap()
-        val barcodes = cells.entries
-            .sortedWith(compareBy({ it.value.total }, { it.key }))
-            .map { (barcode, cell) ->
-                val status = when {
-                    cell.total <= 0 -> OUT_OF_STOCK
-                    row.status == LOW_STOCK -> LOW_STOCK
-                    else -> NORMAL
-                }
+        // 与列表口径一致：货期 / 可补 / 起订量取商品库最新值，商品库没有的款走人工覆盖
+        val product = productInfoMap()[row.osn]
+        val override = replenishOverrideMap()[row.osn]
+        val leadTimeDays = override?.leadTimeDays ?: product?.leadTimeDays ?: row.leadTimeDays
+        val replenishable = override?.replenishable ?: product?.replenishable ?: true
+        val moq = product?.replenishMoq ?: 0
+        val alerts = applySuggestions(
+            barcodeAlerts(target, built, window, leadTimeDays),
+            leadTimeDays,
+            moq,
+            replenishable
+        )
+        val barcodes = alerts
+            .sortedWith(compareBy({ it.totalStock }, { it.barcode }))
+            .map { alert ->
+                val cell = cells[alert.barcode]
                 StockoutBarcodeRow(
-                    barcode = barcode,
-                    mainStock = cell.mainStock,
-                    purchaseStock = cell.purchaseStock,
-                    tmallStock = cell.tmallStock,
-                    boxStock = cell.boxStock,
-                    cloudStock = cell.cloudStock,
-                    totalStock = cell.total,
-                    status = status
+                    barcode = alert.barcode,
+                    size = alert.size,
+                    mainStock = cell?.mainStock ?: 0,
+                    purchaseStock = cell?.purchaseStock ?: 0,
+                    tmallStock = cell?.tmallStock ?: 0,
+                    boxStock = cell?.boxStock ?: 0,
+                    cloudStock = cell?.cloudStock ?: 0,
+                    totalStock = alert.totalStock,
+                    inTransitQty = alert.inTransitQty,
+                    salesQty = alert.salesQty,
+                    dailySales = alert.dailySales,
+                    sellableDays = alert.sellableDays,
+                    status = alert.status,
+                    suggestQty = alert.suggestQty
                 )
             }
         return StockoutBarcodeView(
             msn = row.msn,
             osn = row.osn,
             totalStock = row.totalStock,
+            inTransitQty = alerts.sumOf { it.inTransitQty },
             dailySales = row.dailySales,
             sellableDays = row.sellableDays,
-            msnStatus = row.status,
+            msnStatus = alertsSeverity(alerts),
+            suggestQty = alerts.sumOf { it.suggestQty },
+            replenishable = replenishable,
+            replenishMoq = moq,
             barcodes = barcodes
         )
     }
@@ -712,7 +1063,7 @@ class StockoutForecastService(
     /** 首页库存看板：仅统计唯品会前缀分仓为主仓/主仓（线下款）的款式 */
     fun dashboard(): StockoutDashboard {
         val rules = loadVipRules()
-        val built = built(7, parseScope(ALL, rules), rules)
+        val built = built(7, parseScope(ALL, rules), rules, emptyList())
         val cells = built.cellsByMsn.values.flatMap { it.values }
         val mainStock = cells.sumOf { it.mainStock }.toLong()
         val purchaseStock = cells.sumOf { it.purchaseStock }.toLong()
@@ -771,6 +1122,84 @@ class StockoutForecastService(
         )
     }
 
+    /** 首页看板「未设置供应商」货号明细：口径与供应商库存卡片一致（近 7 天、主仓/主仓（线下款）） */
+    fun dashboardUnsetSupplierRows(): List<StockoutMsnRow> {
+        val rules = loadVipRules()
+        val built = built(7, parseScope(ALL, rules), rules, emptyList())
+        val supplierByMsn = dimensions().supplierByMsn
+        return built.rows
+            .filter { supplierByMsn[it.msn].isNullOrBlank() }
+            .sortedByDescending { it.totalStock }
+    }
+
+    /** 回货时间筛选项：来自金山文档导入的补货在途，按回货日期汇总 */
+    fun inTransitArrivals(): List<InTransitArrivalOption> = jdbcTemplate.query(
+        "SELECT expected_date, SUM(qty) AS qty, COUNT(*) AS cnt FROM inventory_in_transit " +
+            "WHERE expected_date IS NOT NULL GROUP BY expected_date ORDER BY expected_date"
+    ) { rs, _ ->
+        InTransitArrivalOption(
+            date = rs.getDate("expected_date").toLocalDate().toString(),
+            qty = rs.getLong("qty"),
+            barcodeCount = rs.getInt("cnt")
+        )
+    }
+
+    /** 补货在途明细（人工维护列表）：按条码模糊 / 回货日期过滤，最多 1000 行 */
+    fun inTransitRows(keyword: String?, arrival: List<String>?): List<InTransitRow> {
+        val sql = StringBuilder(
+            "SELECT barcode, expected_date, qty, imported_by, imported_at FROM inventory_in_transit"
+        )
+        val conditions = mutableListOf<String>()
+        val args = mutableListOf<Any>()
+        keyword?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            conditions += "barcode LIKE ?"
+            args += "%$it%"
+        }
+        val dates = parseArrivalDates(arrival)
+        if (dates.isNotEmpty()) {
+            conditions += "expected_date IN (${dates.joinToString(",") { "?" }})"
+            dates.forEach { args += java.sql.Date.valueOf(it) }
+        }
+        if (conditions.isNotEmpty()) sql.append(" WHERE ").append(conditions.joinToString(" AND "))
+        sql.append(" ORDER BY expected_date, barcode LIMIT 1000")
+        return jdbcTemplate.query(sql.toString(), { rs, _ ->
+            InTransitRow(
+                barcode = rs.getString("barcode"),
+                expectedDate = rs.getDate("expected_date").toLocalDate().toString(),
+                qty = rs.getInt("qty"),
+                importedBy = rs.getString("imported_by"),
+                importedAt = rs.getTimestamp("imported_at")?.toLocalDateTime()
+            )
+        }, *args.toTypedArray())
+    }
+
+    /** 人工维护补货在途：qty<=0 删除该条码当日记录，否则覆盖数量 */
+    @Transactional
+    fun saveInTransitRow(request: InTransitSaveRequest, username: String): Boolean {
+        val barcode = request.barcode.trim()
+        if (barcode.isEmpty()) throw IllegalArgumentException("条码不能为空")
+        if (barcode.length > 64) throw IllegalArgumentException("条码长度不能超过 64 位")
+        val date = runCatching { LocalDate.parse(request.expectedDate.trim()) }
+            .getOrElse { throw IllegalArgumentException("回货日期格式应为 yyyy-MM-dd") }
+        if (request.qty < 0) throw IllegalArgumentException("在途数量不能小于 0")
+        val day = java.sql.Date.valueOf(date)
+        if (request.qty == 0) {
+            jdbcTemplate.update(
+                "DELETE FROM inventory_in_transit WHERE barcode = ? AND expected_date = ?",
+                barcode, day
+            )
+        } else {
+            jdbcTemplate.update(
+                "INSERT INTO inventory_in_transit (barcode, expected_date, qty, doc_token, imported_by, imported_at) " +
+                    "VALUES (?, ?, ?, '', ?, NOW()) " +
+                    "ON DUPLICATE KEY UPDATE qty = VALUES(qty), imported_by = VALUES(imported_by), imported_at = NOW()",
+                barcode, day, request.qty, username
+            )
+        }
+        cache.invalidate()
+        return true
+    }
+
     /** 首屏预热：启动后异步算一次默认窗口（近 7 天 / 全部分仓），用户进页面即命中缓存 */
     @EventListener(ApplicationReadyEvent::class)
     fun warmUp() {
@@ -778,7 +1207,7 @@ class StockoutForecastService(
             runCatching { Thread.sleep(3_000) }
             runCatching {
                 val rules = loadVipRules()
-                built(7, parseScope(ALL, rules), rules)
+                built(7, parseScope(ALL, rules), rules, emptyList())
                 log.info("断货预估缓存预热完成")
             }.onFailure { log.warn("断货预估缓存预热失败：{}", it.message) }
         }.apply {
@@ -790,9 +1219,15 @@ class StockoutForecastService(
     /**
      * 取预估结果：命中缓存直接返回，未命中时按 key 加锁重算，避免并发重复计算。
      */
-    private fun built(windowDays: Int, scope: VipScope, rules: List<VipRule>): BuiltForecast {
+    private fun built(
+        windowDays: Int,
+        scope: VipScope,
+        rules: List<VipRule>,
+        arrivalDates: List<LocalDate>
+    ): BuiltForecast {
         val version = cache.version()
-        val key = "$windowDays|${scope.code}"
+        val arrivalKey = arrivalDates.joinToString(",") { it.toString() }
+        val key = "$windowDays|${scope.code}|$arrivalKey"
         builtCache[key]?.takeIf { it.version == version && it.createdAt + BUILT_TTL_MS > System.currentTimeMillis() }
             ?.let { return it.built }
 
@@ -801,7 +1236,7 @@ class StockoutForecastService(
             builtCache[key]
                 ?.takeIf { it.version == version && it.createdAt + BUILT_TTL_MS > System.currentTimeMillis() }
                 ?.let { return it.built }
-            val built = build(windowDays, scope, rules)
+            val built = build(windowDays, scope, rules, arrivalDates)
             builtCache[key] = CachedBuild(version, System.currentTimeMillis(), built)
             return built
         }
@@ -810,7 +1245,8 @@ class StockoutForecastService(
     private fun build(
         windowDays: Int,
         scope: VipScope,
-        rules: List<VipRule>
+        rules: List<VipRule>,
+        arrivalDates: List<LocalDate>
     ): BuiltForecast {
         val started = System.currentTimeMillis()
         val dims = dimensions()
@@ -867,6 +1303,8 @@ class StockoutForecastService(
             .toList()
 
         val salesByMsn = LinkedHashMap<String, SalesAgg>()
+        // 条码自身销量：断货判断按条码，可售天数与预警文案都以此为准
+        val salesByMsnBarcode = HashMap<String, MutableMap<String, Long>>()
         bundle.orderRows.forEach { row ->
             val key = resolveSalesMsn(row.barcode, row.osn, msnSet, msnLengths, skuByBarcode, productByBarcode)
                 ?: return@forEach
@@ -878,6 +1316,12 @@ class StockoutForecastService(
             val platform = row.platform.ifBlank { "其他平台" }
             val shopKey = PlatformShop(platform, shopLabel(platform, row.shopName))
             agg.byPlatform[shopKey] = (agg.byPlatform[shopKey] ?: 0L) + row.salesQty
+            val byBarcode = salesByMsnBarcode.getOrPut(key) { HashMap() }
+            byBarcode[row.barcode] = (byBarcode[row.barcode] ?: 0L) + row.salesQty
+        }
+        val sizeByBarcode = HashMap<String, String>(skuByBarcode.size)
+        skuByBarcode.forEach { (barcode, info) ->
+            if (info.size.isNotBlank()) sizeByBarcode[barcode] = info.size
         }
 
         // 库存始终按物理仓口径汇总：主仓 + 进货仓 + 天猫仓 + 云仓全国
@@ -910,9 +1354,25 @@ class StockoutForecastService(
             cellsByMsn.getOrPut(key) { LinkedHashMap() }[barcode] = cell
         }
 
+        // 补货在途：按条码归属到货号与分仓，与库存同口径；无库存的条码也要建单元格
+        inTransitTotals(arrivalDates).forEach { (barcode, qty) ->
+            val mappedMsn = skuByBarcode[barcode]?.msn ?: productByBarcode[barcode]?.msn
+            val maybeMain = startsWithAny(barcode, mainPrefixes) ||
+                (mappedMsn != null && startsWithAny(mappedMsn, mainPrefixes))
+            if (!maybeMain) return@forEach
+            val key = resolveStockMsn(barcode, msnSet, msnLengths, skuByBarcode, productByBarcode)
+                ?: resolveAgainst(barcode, osnSet, osnLengths)
+                ?: return@forEach
+            if (!isVipMainStyle(key, scope, rules)) return@forEach
+            val cell = cellsByMsn.getOrPut(key) { LinkedHashMap() }
+                .getOrPut(barcode) { StockCell() }
+            cell.inTransitQty += qty
+        }
+
         val metaByMsn = metaFor(salesByMsn.keys)
 
         val leadTimeByOsn = dims.leadTimeByOsn
+        val alertsByMsn = HashMap<String, List<StockoutBarcodeAlert>>(salesByMsn.size)
         val rows = salesByMsn.mapNotNull { (msn, agg) ->
             val cells = cellsByMsn[msn] ?: emptyMap()
             val mainStock = cells.values.sumOf { it.mainStock }
@@ -921,6 +1381,7 @@ class StockoutForecastService(
             val boxStock = mainStock + purchaseStock + tmallStock
             val cloudStock = cells.values.sumOf { it.cloudStock }
             val totalStock = boxStock + cloudStock
+            val inTransitQty = cells.values.sumOf { it.inTransitQty }
             val dailySales = agg.salesQty.toBigDecimal()
                 .divide(windowDays.toBigDecimal(), 3, RoundingMode.HALF_UP)
             val sellableDays = totalStock.toBigDecimal()
@@ -928,10 +1389,14 @@ class StockoutForecastService(
             val meta = metaByMsn[msn]
             val osn = meta?.osn?.takeIf { it.isNotBlank() } ?: agg.osn
             val leadTimeDays = leadTimeByOsn[osn] ?: DEFAULT_LEAD_TIME_DAYS
-            val status = when {
-                totalStock <= 0 -> OUT_OF_STOCK
-                sellableDays <= leadTimeDays.toBigDecimal() -> LOW_STOCK
-                else -> NORMAL
+            val alerts = computeBarcodeAlerts(
+                msn, cellsByMsn, salesByMsnBarcode, sizeByBarcode, windowDays, leadTimeDays
+            )
+            alertsByMsn[msn] = alerts
+            // 货号展示可售天数取最严重条码：存在断货条码记为 0，否则取有销量条码中的最小值
+            val barcodeSellableDays = when {
+                alerts.any { it.status == OUT_OF_STOCK } -> BigDecimal.ZERO
+                else -> alerts.filter { it.salesQty > 0 }.minOfOrNull { it.sellableDays }
             }
             val vipWarehouse = vipWarehouse(msn, rules)
             StockoutMsnRow(
@@ -951,15 +1416,17 @@ class StockoutForecastService(
                 boxStock = boxStock,
                 cloudStock = cloudStock,
                 totalStock = totalStock,
-                barcodeCount = cells.size,
-                outOfStockBarcodeCount = cells.values.count { it.total <= 0 },
+                inTransitQty = inTransitQty,
+                barcodeCount = alerts.size,
+                outOfStockBarcodeCount = alerts.count { it.status == OUT_OF_STOCK },
+                barcodeAlerts = alerts.filter { it.status != NORMAL },
                 salesQty = agg.salesQty,
                 platformSales = agg.byPlatform.entries
                     .sortedByDescending { it.value }
                     .map { StockoutPlatformSales(it.key.platform, it.key.shopName, it.value) },
                 dailySales = dailySales,
-                sellableDays = sellableDays,
-                status = status
+                sellableDays = barcodeSellableDays ?: sellableDays,
+                status = alertsSeverity(alerts)
             )
         }
 
@@ -985,6 +1452,9 @@ class StockoutForecastService(
             scope = scope,
             rows = rows,
             cellsByMsn = cellsByMsn,
+            salesByMsnBarcode = salesByMsnBarcode,
+            sizeByBarcode = sizeByBarcode,
+            alertsByMsn = alertsByMsn,
             excludedNoSalesCount = excludedNoSalesCount,
             statStart = bundle.statStart,
             statEnd = bundle.statEnd,
@@ -1169,13 +1639,43 @@ class StockoutForecastService(
         return days
     }
 
+    /** 回货日期入参（yyyy-MM-dd），非法值忽略 */
+    private fun parseArrivalDates(arrival: List<String>?): List<LocalDate> =
+        arrival.orEmpty()
+            .mapNotNull { value -> runCatching { LocalDate.parse(value.trim()) }.getOrNull() }
+            .distinct()
+            .sorted()
+
+    /** 在途数量按条码汇总；arrivalDates 为空表示全部回货时间 */
+    private fun inTransitTotals(arrivalDates: List<LocalDate>): Map<String, Int> {
+        val sql = StringBuilder("SELECT barcode, SUM(qty) AS qty FROM inventory_in_transit")
+        val args = mutableListOf<Any>()
+        if (arrivalDates.isNotEmpty()) {
+            sql.append(" WHERE expected_date IN (")
+                .append(arrivalDates.joinToString(",") { "?" })
+                .append(")")
+            arrivalDates.forEach { args += java.sql.Date.valueOf(it) }
+        }
+        sql.append(" GROUP BY barcode")
+        return jdbcTemplate.query(
+            sql.toString(),
+            { rs, _ -> rs.getString("barcode") to rs.getInt("qty") },
+            *args.toTypedArray()
+        ).toMap()
+    }
+
     /** 列表与导出共用的行筛选：款号/货号逐项模糊，三级品类多选，字段间 AND、字段内 OR */
     private fun rowPredicate(
         keyword: String?,
         osn: List<String>?,
         msn: List<String>?,
         category: String?,
-        remarkKeyword: String? = null
+        remarkKeyword: String? = null,
+        supplier: List<String>? = null,
+        supplierCode: List<String>? = null,
+        salesTier: List<String>? = null,
+        clearance: Boolean? = null,
+        tags: List<String>? = null
     ): (StockoutMsnRow) -> Boolean {
         val kw = keyword?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
         val osnFilters = normalizeFilters(osn)
@@ -1186,13 +1686,39 @@ class StockoutForecastService(
             ?.filter { it.isNotEmpty() }
             ?.toSet()
             ?.takeIf { it.isNotEmpty() }
+        val supplierFilters = normalizeExactFilters(supplier)
+        val supplierCodeFilters = normalizeExactFilters(supplierCode)
+        val tierFilter = SalesTierFilter.parse(salesTier)
+        val productTags = normalizeExactFilters(tags)
         return { row ->
             matchesKeyword(row, kw) &&
                 matchesAny(row.osn, osnFilters) &&
                 matchesAny(row.msn, msnFilters) &&
                 (cats == null || row.categoryName in cats) &&
-                matchesRemark(row.remark, remarkKeyword)
+                matchesRemark(row.remark, remarkKeyword) &&
+                matchesSupplier(row.supplier, supplierFilters) &&
+                (supplierCodeFilters == null || row.supplierCode in supplierCodeFilters) &&
+                (tierFilter == null || tierFilter.matches(row)) &&
+                (clearance == null || row.clearancePlanName.isNullOrBlank() != clearance) &&
+                (productTags == null || productTags.all { it in row.productTags })
         }
+    }
+
+    /** 供应商筛选：`NONE` 表示未设置，可与具体供应商并选取并集 */
+    private fun matchesSupplier(value: String, filters: List<String>?): Boolean {
+        if (filters == null) return true
+        val names = filters.filter { !it.equals(FILTER_NONE, ignoreCase = true) }
+        if (value.isBlank()) return filters.size > names.size
+        return value in names
+    }
+
+    /** 精确多值筛选：去空、去重，不按分隔符拆分（供应商名称可能含空格） */
+    private fun normalizeExactFilters(values: List<String>?): List<String>? {
+        val cleaned = values.orEmpty()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        return cleaned.takeIf { it.isNotEmpty() }
     }
 
     /** 备注筛选：模糊包含，忽略大小写；未填则不过滤 */
@@ -1230,7 +1756,10 @@ internal data class ProductReplenishInfo(
     val productId: Long,
     val replenishable: Boolean,
     val replenishMoq: Int,
-    val leadTimeDays: Int
+    val leadTimeDays: Int,
+    val supplier: String = "",
+    val supplierCode: String = "",
+    val tags: List<String> = emptyList()
 )
 
 /** 断货预估页对商品库外款式的人工补货覆盖（NULL 表示该项未设置） */
@@ -1238,3 +1767,32 @@ internal data class ReplenishOverride(
     val replenishable: Boolean?,
     val leadTimeDays: Int?
 )
+
+/** 销售分层筛选：数字为销量分层（0 未计算），其余为附加分层标签，多选取并集 */
+internal data class SalesTierFilter(
+    val levels: Set<Int>,
+    val tagNames: Set<String>
+) {
+    fun matches(row: StockoutMsnRow): Boolean {
+        if (row.salesTier > 0 && row.salesTier in levels) return true
+        if (row.salesTierTags.any { it in tagNames }) return true
+        return 0 in levels && row.salesTier == 0
+    }
+
+    companion object {
+        fun parse(values: List<String>?): SalesTierFilter? {
+            val items = values.orEmpty()
+                .flatMap { it.split(',', '，', ';', '；', '、', ' ', '\n', '\t') }
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            if (items.isEmpty()) return null
+            val levels = items.mapNotNull { it.toIntOrNull() }
+                .filter { it in 0..6 }
+                .toSet()
+            val tagNames = items.filter { it.toIntOrNull() == null }.toSet()
+            if (levels.isEmpty() && tagNames.isEmpty()) return null
+            return SalesTierFilter(levels, tagNames)
+        }
+    }
+}

@@ -22,6 +22,7 @@ import com.soofashion.mpts.module.compass.dto.CompassRejectMsnRow
 import com.soofashion.mpts.module.compass.dto.CompassRejectTotalsRow
 import com.soofashion.mpts.module.compass.dto.CompassRejectWarehouseRow
 import com.soofashion.mpts.module.compass.dto.CompassStylePriceRow
+import com.soofashion.mpts.module.compass.dto.CompassSupplierUnsetMsnRow
 import com.soofashion.mpts.module.compass.dto.CompassWarehouseDailyRow
 import com.soofashion.mpts.module.compass.dto.CompassWarehouseOnlineDailyRow
 import com.soofashion.mpts.module.compass.dto.CompassWarehouseRejectDailyRow
@@ -353,6 +354,62 @@ interface CompassAnalysisMapper {
         @Param("rules") rules: List<WarehousePrefixRule>,
         @Param("warehouses") warehouses: List<String>
     ): List<CompassAnalysisCategoryRow>
+
+    /** 「未设置供应商」货号明细（明细表口径）：商品资料未维护供应商的货号 */
+    @Select(
+        """
+        <script>
+        SELECT s.msn AS msn,
+               COALESCE(MAX(s.osn), '') AS osn,
+               COALESCE(MAX(s.product_name), '') AS product_name,
+               COALESCE(MAX(NULLIF(TRIM(s.category_name), '')), '未分类') AS category_name,
+               COALESCE(SUM(s.sales_qty), 0) AS sales_qty,
+               COALESCE(SUM(s.sales_amount), 0) AS sales_amount,
+               COALESCE(SUM(s.exposure_uv), 0) AS exposure_uv,
+               COALESCE(SUM(s.detail_uv), 0) AS detail_uv,
+               COALESCE(SUM(s.customer_count), 0) AS customer_count
+        FROM compass_sku_sales s
+        <if test="useDateIndex">FORCE INDEX(idx_date)</if>
+        LEFT JOIN (
+          SELECT msn, MAX(supplier) AS supplier
+          FROM (
+            SELECT k.msn AS msn, NULLIF(TRIM(p.supplier), '') AS supplier
+            FROM product_sku k
+            JOIN product p ON CONVERT(p.osn USING utf8mb4) = CONVERT(k.osn USING utf8mb4)
+            WHERE k.msn IS NOT NULL AND k.msn != ''
+            UNION ALL
+            SELECT p.msn AS msn, NULLIF(TRIM(p.supplier), '') AS supplier
+            FROM product p
+            WHERE p.msn IS NOT NULL AND p.msn != ''
+          ) x
+          GROUP BY msn
+        ) p ON CONVERT(p.msn USING utf8mb4) = CONVERT(s.msn USING utf8mb4)
+        WHERE s.stat_date BETWEEN #{startDate} AND #{endDate}
+          AND s.msn IS NOT NULL AND s.msn != ''
+          AND p.supplier IS NULL
+        <if test="warehouses != null and warehouses.size() > 0">
+          AND (
+            CASE
+            <foreach collection="rules" item="rule">
+              WHEN s.msn LIKE CONCAT(#{rule.prefix}, '%') THEN #{rule.groupName}
+            </foreach>
+            ELSE '未配置'
+            END
+          ) IN
+          <foreach collection="warehouses" item="w" open="(" separator="," close=")">#{w}</foreach>
+        </if>
+        GROUP BY s.msn
+        ORDER BY SUM(s.sales_amount) DESC
+        </script>
+        """
+    )
+    fun selectUnsetSupplierMsnRows(
+        @Param("startDate") startDate: LocalDate,
+        @Param("endDate") endDate: LocalDate,
+        @Param("useDateIndex") useDateIndex: Boolean,
+        @Param("rules") rules: List<WarehousePrefixRule>,
+        @Param("warehouses") warehouses: List<String>
+    ): List<CompassSupplierUnsetMsnRow>
 
     /** 单个三级分类的按日销售趋势（明细表口径） */
     @Select(

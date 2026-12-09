@@ -16,7 +16,7 @@ object SysConfigSensitivity {
     private val SENSITIVE_HINTS = listOf("private", "secret", "password", "api_v3", "access-key", "token")
 
     /** key 含敏感词但实际是普通数值配置，不参与脱敏 */
-    private val NON_SENSITIVE = setOf("sign.secret.expire.hours")
+    private val NON_SENSITIVE = setOf("sign.secret.expire.hours", "wps.doc_token")
 
     /** 发信模板（短信/邮件）类配置一律不脱敏：模板 ID/CODE 不是凭证，需明文回显便于核对 */
     private val NON_SENSITIVE_HINTS = listOf(".template.")

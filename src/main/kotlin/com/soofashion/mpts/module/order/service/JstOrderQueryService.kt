@@ -18,7 +18,7 @@ import java.time.format.DateTimeFormatter
 /**
  * 聚水潭订单查询。
  *
- * 26 个维度全部支持筛选；字段名走白名单映射到物理列，避免拼接 SQL 注入。
+ * 29 个维度全部支持筛选；字段名走白名单映射到物理列，避免拼接 SQL 注入。
  */
 @Service
 class JstOrderQueryService(
@@ -260,6 +260,9 @@ class JstOrderQueryService(
         unitPrice = unitPrice?.toPlainString(),
         storeName = storeName,
         productAmount = productAmount?.toPlainString(),
+        payableAmount = payableAmount?.toPlainString(),
+        paidAmount = paidAmount?.toPlainString(),
+        deductionAmount = deductionAmount?.toPlainString(),
         subOrderNo = subOrderNo,
         nationalCode = nationalCode,
         onlineSubOrderNo = onlineSubOrderNo,
@@ -292,6 +295,9 @@ class JstOrderQueryService(
             "unitPrice" to "unit_price",
             "storeName" to "store_name",
             "productAmount" to "product_amount",
+            "payableAmount" to "payable_amount",
+            "paidAmount" to "paid_amount",
+            "deductionAmount" to "deduction_amount",
             "subOrderNo" to "sub_order_no",
             "nationalCode" to "national_code",
             "onlineSubOrderNo" to "online_sub_order_no",
@@ -304,6 +310,7 @@ class JstOrderQueryService(
         )
 
         private val DATE_FIELDS = setOf("orderTime", "paymentTime", "shipTime")
-        private val NUMBER_FIELDS = setOf("quantity", "unitPrice", "productAmount", "originalPrice")
+        private val NUMBER_FIELDS =
+            setOf("quantity", "unitPrice", "productAmount", "payableAmount", "paidAmount", "deductionAmount", "originalPrice")
     }
 }

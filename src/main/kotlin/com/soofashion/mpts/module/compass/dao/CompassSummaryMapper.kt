@@ -9,6 +9,7 @@ import com.soofashion.mpts.module.compass.dto.CompassAnalysisTotalsRow
 import com.soofashion.mpts.module.compass.dto.CompassCategoryDailyTotal
 import com.soofashion.mpts.module.compass.dto.CompassCategoryTrendRow
 import com.soofashion.mpts.module.compass.dto.CompassNewProductRow
+import com.soofashion.mpts.module.compass.dto.CompassSupplierUnsetMsnRow
 import com.soofashion.mpts.module.compass.dto.CompassWarehouseDailyRow
 import org.apache.ibatis.annotations.Mapper
 import org.apache.ibatis.annotations.Param
@@ -306,6 +307,39 @@ interface CompassSummaryMapper {
         @Param("endDate") endDate: LocalDate,
         @Param("warehouses") warehouses: List<String>
     ): List<CompassAnalysisCategoryRow>
+
+    /** 「未设置供应商」货号明细：口径与供应商汇总一致，仅取映射缺失或供应商为空的货号 */
+    @Select(
+        """
+        <script>
+        SELECT d.msn AS msn,
+               COALESCE(MAX(d.osn), '') AS osn,
+               COALESCE(MAX(c.product_name), '') AS product_name,
+               COALESCE(MAX(NULLIF(TRIM(c.category_name), '')), '未分类') AS category_name,
+               COALESCE(SUM(d.sales_qty), 0) AS sales_qty,
+               COALESCE(SUM(d.sales_amount), 0) AS sales_amount,
+               COALESCE(SUM(d.exposure_uv), 0) AS exposure_uv,
+               COALESCE(SUM(d.detail_uv), 0) AS detail_uv,
+               COALESCE(SUM(d.customer_count), 0) AS customer_count
+        FROM compass_msn_sales_daily d
+        LEFT JOIN compass_msn_supplier m ON m.msn = d.msn
+        LEFT JOIN compass_msn_summary c ON c.msn = d.msn
+        WHERE d.stat_date BETWEEN #{startDate} AND #{endDate}
+          AND m.supplier IS NULL
+        <if test="warehouses != null and warehouses.size() > 0">
+          AND d.warehouse IN
+          <foreach collection="warehouses" item="w" open="(" separator="," close=")">#{w}</foreach>
+        </if>
+        GROUP BY d.msn
+        ORDER BY SUM(d.sales_amount) DESC
+        </script>
+        """
+    )
+    fun selectUnsetSupplierMsnRows(
+        @Param("startDate") startDate: LocalDate,
+        @Param("endDate") endDate: LocalDate,
+        @Param("warehouses") warehouses: List<String>
+    ): List<CompassSupplierUnsetMsnRow>
 
     /**
      * 新品批次：首日来自 compass_msn_summary，动销指标回明细表按货号聚合。

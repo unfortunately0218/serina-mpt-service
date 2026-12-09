@@ -56,6 +56,7 @@ class SecurityConfig(
                     .requestMatchers("/api/pay/notify/**").permitAll() // 支付渠道异步回调（无JWT，方法内@SkipSignCheck）
                     .requestMatchers("/api/pay/return/**").permitAll() // 支付同步跳转返回
                     .requestMatchers("/api/mcp", "/api/mcp/**").permitAll() // MCP 端点自行校验 Bearer 令牌
+                    .requestMatchers("/api/wps/callback").permitAll() // 金山文档 OAuth2 回调（校验 state）
                     .requestMatchers("/error").permitAll() // 错误转发放行，避免 404/500 被鉴权改写成 401
                     .anyRequest().authenticated()
             }

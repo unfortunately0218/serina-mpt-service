@@ -12,6 +12,7 @@ import com.soofashion.mpts.module.compass.dto.CompassProductDailyResponse
 import com.soofashion.mpts.module.compass.dto.CompassRejectAnalysisResponse
 import com.soofashion.mpts.module.compass.dto.CompassSalesOverviewResponse
 import com.soofashion.mpts.module.compass.dto.CompassSupplierAnalysisResponse
+import com.soofashion.mpts.module.compass.dto.CompassSupplierUnsetMsnRow
 import com.soofashion.mpts.module.compass.dto.CompassWarehouseOnlineResponse
 import com.soofashion.mpts.module.compass.dto.CompassWarehouseTimelineResponse
 import com.soofashion.mpts.module.compass.service.CompassAnalysisService
@@ -139,6 +140,26 @@ class CompassAnalysisController(
             )
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "加载供应商销售分析失败")
+        }
+    }
+
+    @RequiresPermission("compass:analysis:supplier:view")
+    @GetMapping("/suppliers/unset-msns")
+    fun unsetSupplierMsns(
+        @RequestParam(required = false) days: Int?,
+        @RequestParam(required = false) startDate: String?,
+        @RequestParam(required = false) endDate: String?,
+        @RequestParam(required = false) warehouses: String?
+    ): ResponseResult<List<CompassSupplierUnsetMsnRow>> {
+        return try {
+            ResponseResult.success(
+                service.unsetSupplierMsns(
+                    days, parseDate(startDate), parseDate(endDate),
+                    parseWarehouses(warehouses)
+                )
+            )
+        } catch (e: Exception) {
+            ResponseResult.error(e.message ?: "加载未设置供应商明细失败")
         }
     }
 

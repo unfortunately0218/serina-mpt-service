@@ -6,14 +6,20 @@ import com.soofashion.mpts.module.inventory.dto.StockoutBarcodeView
 import com.soofashion.mpts.module.inventory.dto.StockoutDashboard
 import com.soofashion.mpts.module.inventory.dto.StockoutForecastPage
 import com.soofashion.mpts.module.inventory.dto.StockoutIgnoreRequest
+import com.soofashion.mpts.module.inventory.dto.StockoutMsnRow
 import com.soofashion.mpts.module.inventory.dto.StockoutRemarkRequest
 import com.soofashion.mpts.module.inventory.dto.StockoutReplenishRequest
+import com.soofashion.mpts.module.inventory.dto.InTransitRow
+import com.soofashion.mpts.module.inventory.dto.InTransitSaveRequest
 import com.soofashion.mpts.module.inventory.dto.WarehouseOption
 import com.soofashion.mpts.module.inventory.service.StockoutForecastService
+import com.soofashion.mpts.module.product.service.ProductService
+import com.soofashion.mpts.module.wps.dto.InTransitArrivalOption
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
+import org.springframework.security.core.context.SecurityContextHolder
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RequestBody
@@ -29,7 +35,8 @@ import java.nio.charset.StandardCharsets
 @RestController
 @RequestMapping("/api/inventory/stockout-forecast")
 class StockoutForecastController(
-    private val forecastService: StockoutForecastService
+    private val forecastService: StockoutForecastService,
+    private val productService: ProductService
 ) {
 
     @RequiresPermission("inventory:stockout-forecast:view")
@@ -46,13 +53,20 @@ class StockoutForecastController(
         @RequestParam(required = false) sortBy: String? = null,
         @RequestParam(required = false) sortOrder: String? = null,
         @RequestParam(required = false) warehouse: String? = null,
-        @RequestParam(required = false) remark: String? = null
+        @RequestParam(required = false) remark: String? = null,
+        @RequestParam(required = false) supplier: List<String>? = null,
+        @RequestParam(required = false) supplierCode: List<String>? = null,
+        @RequestParam(required = false) salesTier: List<String>? = null,
+        @RequestParam(required = false) clearance: Boolean? = null,
+        @RequestParam(required = false) tags: List<String>? = null,
+        @RequestParam(required = false) arrival: List<String>? = null
     ): ResponseResult<StockoutForecastPage> {
         return try {
             ResponseResult.success(
                 forecastService.page(
                     pageNum, pageSize, windowDays,
-                    keyword, osn, msn, category, status, sortBy, sortOrder, warehouse, remark
+                    keyword, osn, msn, category, status, sortBy, sortOrder, warehouse, remark,
+                    supplier, supplierCode, salesTier, clearance, tags, arrival
                 )
             )
         } catch (e: Exception) {
@@ -69,10 +83,20 @@ class StockoutForecastController(
         @RequestParam(required = false) osn: List<String>? = null,
         @RequestParam(required = false) msn: List<String>? = null,
         @RequestParam(required = false) category: String? = null,
-        @RequestParam(required = false) warehouse: String? = null
+        @RequestParam(required = false) warehouse: String? = null,
+        @RequestParam(required = false) remark: String? = null,
+        @RequestParam(required = false) supplier: List<String>? = null,
+        @RequestParam(required = false) supplierCode: List<String>? = null,
+        @RequestParam(required = false) salesTier: List<String>? = null,
+        @RequestParam(required = false) clearance: Boolean? = null,
+        @RequestParam(required = false) tags: List<String>? = null,
+        @RequestParam(required = false) arrival: List<String>? = null
     ): ResponseEntity<*> {
         return try {
-            val file = forecastService.export(windowDays, keyword, osn, msn, category, warehouse)
+            val file = forecastService.export(
+                windowDays, keyword, osn, msn, category, warehouse, remark,
+                supplier, supplierCode, salesTier, clearance, tags, arrival
+            )
             val encoded = URLEncoder.encode(file.fileName, StandardCharsets.UTF_8)
                 .replace("+", "%20")
             ResponseEntity.ok()
@@ -104,7 +128,9 @@ class StockoutForecastController(
     @PostMapping("/remark")
     fun remark(@RequestBody request: StockoutRemarkRequest): ResponseResult<Int> {
         return try {
-            ResponseResult.success(forecastService.setRemark(request.msn, request.remark))
+            ResponseResult.success(
+                forecastService.setRemark(request.msn, request.remark, request.expireAt)
+            )
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "保存货号备注失败")
         }
@@ -124,6 +150,22 @@ class StockoutForecastController(
         }
     }
 
+    /** 供应商 / 商品标签筛选选项：与商品列表同源，断货预估页无需商品列表权限 */
+    @RequiresPermission("inventory:stockout-forecast:view")
+    @GetMapping("/filters")
+    fun filters(): ResponseResult<Map<String, Any>> {
+        return try {
+            ResponseResult.success(
+                mapOf(
+                    "suppliers" to productService.listSuppliers(),
+                    "tags" to productService.listTags()
+                )
+            )
+        } catch (e: Exception) {
+            ResponseResult.error(e.message ?: "查询筛选选项失败")
+        }
+    }
+
     @RequiresPermission("inventory:stockout-forecast:view")
     @GetMapping("/warehouses")
     fun warehouses(): ResponseResult<List<WarehouseOption>> {
@@ -139,12 +181,59 @@ class StockoutForecastController(
     fun barcodes(
         @RequestParam("msn") msn: String,
         @RequestParam(defaultValue = "7") windowDays: Int,
-        @RequestParam(required = false) warehouse: String? = null
+        @RequestParam(required = false) warehouse: String? = null,
+        @RequestParam(required = false) arrival: List<String>? = null
     ): ResponseResult<StockoutBarcodeView> {
         return try {
-            ResponseResult.success(forecastService.barcodes(msn, windowDays, warehouse))
+            ResponseResult.success(forecastService.barcodes(msn, windowDays, warehouse, arrival))
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "查询条码明细失败")
+        }
+    }
+
+    /** 回货时间筛选项：来自金山文档导入的补货在途 */
+    @RequiresPermission("inventory:stockout-forecast:view")
+    @GetMapping("/in-transit/arrivals")
+    fun inTransitArrivals(): ResponseResult<List<InTransitArrivalOption>> {
+        return try {
+            ResponseResult.success(forecastService.inTransitArrivals())
+        } catch (e: Exception) {
+            ResponseResult.error(e.message ?: "查询回货时间失败")
+        }
+    }
+
+    /** 补货在途明细（人工维护列表）：读取沿用查看权限 */
+    @RequiresPermission("inventory:stockout-forecast:view")
+    @GetMapping("/in-transit")
+    fun inTransitRows(
+        @RequestParam(required = false) keyword: String? = null,
+        @RequestParam(required = false) arrival: List<String>? = null
+    ): ResponseResult<List<InTransitRow>> {
+        return try {
+            ResponseResult.success(forecastService.inTransitRows(keyword, arrival))
+        } catch (e: Exception) {
+            ResponseResult.error(e.message ?: "查询补货在途明细失败")
+        }
+    }
+
+    /** 人工维护补货在途：qty<=0 删除该条码当日记录；与金山导入共用写权限 */
+    @RequiresPermission("inventory:stockout-forecast:wps-import")
+    @PostMapping("/in-transit")
+    fun saveInTransitRow(@RequestBody request: InTransitSaveRequest): ResponseResult<Boolean> {
+        return try {
+            ResponseResult.success(forecastService.saveInTransitRow(request, currentUsername()))
+        } catch (e: Exception) {
+            ResponseResult.error(e.message ?: "保存在途数量失败")
+        }
+    }
+
+    private fun currentUsername(): String {
+        val auth = SecurityContextHolder.getContext().authentication ?: return "system"
+        val principal = auth.principal
+        return if (principal is org.springframework.security.core.userdetails.UserDetails) {
+            principal.username
+        } else {
+            principal?.toString() ?: "system"
         }
     }
 
@@ -155,6 +244,17 @@ class StockoutForecastController(
             ResponseResult.success(forecastService.dashboard())
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "查询库存看板失败")
+        }
+    }
+
+    /** 库存看板「未设置供应商」货号明细 */
+    @RequiresPermission("inventory:stockout-forecast:view")
+    @GetMapping("/dashboard/unset-suppliers")
+    fun dashboardUnsetSuppliers(): ResponseResult<List<StockoutMsnRow>> {
+        return try {
+            ResponseResult.success(forecastService.dashboardUnsetSupplierRows())
+        } catch (e: Exception) {
+            ResponseResult.error(e.message ?: "查询未设置供应商明细失败")
         }
     }
 }

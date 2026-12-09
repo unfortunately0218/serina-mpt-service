@@ -130,7 +130,7 @@ class ProductSkuService(
         if (codes.isEmpty()) return emptyMap()
         return productSkuMapper.selectList(
             QueryWrapper<ProductSkuEntity>()
-                .select("osn", "msn", "status", "product_code")
+                .select("osn", "msn", "status", "product_code", "replenishable")
                 .`in`("osn", codes)
         ).groupBy { it.osn }.mapValues { (_, skus) ->
             val msnStatuses = skus.filter { !it.msn.isNullOrBlank() }
@@ -147,7 +147,8 @@ class ProductSkuService(
                 overallStatus = aggregateStatus(skus.map { it.status }),
                 msnStatuses = msnStatuses,
                 shelfProductCode = pickShelfProductCode(msnStatuses),
-                skuCount = skus.size
+                skuCount = skus.size,
+                allReplenishable = skus.all { it.replenishable }
             )
         }
     }
@@ -432,5 +433,7 @@ data class ProductSkuStatusSnapshot(
     /** 上架货号的商品ID（MID） */
     val shelfProductCode: String? = null,
     /** 款内 SKU 总数（用于商城上架状态聚合） */
-    val skuCount: Int = 0
+    val skuCount: Int = 0,
+    /** 全部 SKU 是否可补（与编辑页款级口径一致：所有颜色可补才算可补） */
+    val allReplenishable: Boolean = true
 )

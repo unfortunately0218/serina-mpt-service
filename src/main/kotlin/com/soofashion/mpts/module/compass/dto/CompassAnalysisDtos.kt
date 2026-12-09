@@ -177,6 +177,21 @@ data class CompassSupplierAnalysisResponse(
     val suppliers: List<CompassCategoryAnalysisItem> = emptyList()
 )
 
+/** 未设置供应商的货号明细 */
+data class CompassSupplierUnsetMsnRow(
+    val msn: String = "",
+    val osn: String = "",
+    val productName: String = "",
+    val categoryName: String = "",
+    val salesQty: Long = 0,
+    val salesAmount: BigDecimal = BigDecimal.ZERO,
+    /** 件单价 = 销售额 / 销量 */
+    val avgPrice: BigDecimal = BigDecimal.ZERO,
+    val exposureUv: Long = 0,
+    val detailUv: Long = 0,
+    val customerCount: Long = 0
+)
+
 /** 单个三级分类的按日原始趋势行 */
 data class CompassCategoryTrendRow(
     val statDate: LocalDate,

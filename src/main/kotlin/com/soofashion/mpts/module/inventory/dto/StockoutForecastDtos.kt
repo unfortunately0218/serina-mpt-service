@@ -52,6 +52,25 @@ data class StockoutMsnRow(
     val productName: String = "",
     val imageUrl: String? = null,
     val categoryName: String = "",
+    /** 商品资料供应商 */
+    val supplier: String = "",
+    /** 商品资料供应商编码 */
+    val supplierCode: String = "",
+    /** 与商品列表一致的标签：清仓 / 独占 / 保留 / 销售分层 / 商品标签 */
+    val tags: List<String> = emptyList(),
+    /** 商品自定义标签（不含清仓/独占/保留/分层），用于标签筛选 */
+    val productTags: List<String> = emptyList(),
+    /** 销售分层等级：1-6，0 表示未计算 */
+    val salesTier: Int = 0,
+    val salesTierName: String = "",
+    /** 销售分层附加标签（过季下架款 / 非应季爆款 / 应季款） */
+    val salesTierTags: List<String> = emptyList(),
+    /** 所属已推进清仓计划名称 */
+    val clearancePlanName: String? = null,
+    /** 平台独占 */
+    val exclusivePlatform: String? = null,
+    /** 平台保留 */
+    val reservedPlatforms: List<String> = emptyList(),
     /** 唯品会前缀分仓：主仓 / 主仓（线下款） */
     val warehouse: String = "",
     val warehouseName: String = "",
@@ -63,6 +82,8 @@ data class StockoutMsnRow(
     val boxStock: Int = 0,
     val cloudStock: Int = 0,
     val totalStock: Int = 0,
+    /** 补货在途（按所选回货时间汇总，条码级合计） */
+    val inTransitQty: Int = 0,
     val barcodeCount: Int = 0,
     val outOfStockBarcodeCount: Int = 0,
     val salesQty: Long = 0,
@@ -70,41 +91,83 @@ data class StockoutMsnRow(
     val platformSales: List<StockoutPlatformSales> = emptyList(),
     val dailySales: BigDecimal = BigDecimal.ZERO,
     val sellableDays: BigDecimal = BigDecimal.ZERO,
-    /** OUT_OF_STOCK 已断货 / LOW_STOCK 即将断货 / NORMAL 正常 */
+    /** 条码维度预警明细（页面仍按到色展示，文案列出具体条码） */
+    val barcodeAlerts: List<StockoutBarcodeAlert> = emptyList(),
+    /** 行状态取条码中最严重的一个：OUT_OF_STOCK / LOW_STOCK / NORMAL */
     val status: String = "NORMAL",
     /** 款号已加入忽略名单：不参与断货预警汇总，默认不展示 */
     val ignored: Boolean = false,
     /** 货号备注（人工维护，可按备注筛选） */
     val remark: String = "",
+    /** 备注有效期，到期后备注自动失效 */
+    val remarkExpireAt: LocalDateTime? = null,
     /** 款维度是否可补货 */
     val replenishable: Boolean = true,
     /** 款维度补货起订量 */
     val replenishMoq: Int = 0,
+    /** 建议补货数量（款合计）：按条码可售差值汇总后按起订量抬升，不可补时为 0 */
+    val suggestQty: Int = 0,
     /** 商品库中的款记录 ID；为空表示该款不在商品库，不能在此页修改补货属性 */
     val productId: Long? = null
 ) : Serializable
 
 /** 货号下条码明细 */
-data class StockoutBarcodeView(    val msn: String = "",
+data class StockoutBarcodeView(
+    val msn: String = "",
     val osn: String = "",
     val totalStock: Int = 0,
+    /** 补货在途（款合计） */
+    val inTransitQty: Int = 0,
     val dailySales: BigDecimal = BigDecimal.ZERO,
     val sellableDays: BigDecimal = BigDecimal.ZERO,
     val msnStatus: String = "NORMAL",
+    /** 款维度建议补货合计，等于下方条码建议之和 */
+    val suggestQty: Int = 0,
+    /** 款维度是否可补：不可补时建议补货全部为 0 */
+    val replenishable: Boolean = true,
+    /** 款维度起订量，用于说明建议补货已按起订量抬升 */
+    val replenishMoq: Int = 0,
     val barcodes: List<StockoutBarcodeRow> = emptyList()
 ) : Serializable
 
-/** 条码库存明细；条码无独立销量，状态跟随所属货号预警 */
+/** 条码库存明细；断货状态按条码自身库存与销量判断 */
 data class StockoutBarcodeRow(
     val barcode: String = "",
+    /** 尺码（product_sku.size），用于预警文案「XX码」 */
+    val size: String = "",
     val mainStock: Int = 0,
     val purchaseStock: Int = 0,
     val tmallStock: Int = 0,
     val boxStock: Int = 0,
     val cloudStock: Int = 0,
     val totalStock: Int = 0,
+    /** 条码补货在途 */
+    val inTransitQty: Int = 0,
+    val salesQty: Long = 0,
+    val dailySales: BigDecimal = BigDecimal.ZERO,
+    val sellableDays: BigDecimal = BigDecimal.ZERO,
     /** OUT_OF_STOCK 已断货 / LOW_STOCK 即将断货 / NORMAL 有货 */
-    val status: String = "NORMAL"
+    val status: String = "NORMAL",
+    /** 条码建议补货数量（按该尺码货期需求与库存差值计算，款起订量抬升部分按销量占比分摊） */
+    val suggestQty: Int = 0
+) : Serializable
+
+/** 条码维度预警：页面按到色展示时用来生成「XX码已断货 / XX码即将断货」 */
+data class StockoutBarcodeAlert(
+    val barcode: String = "",
+    /** 尺码，为空时前端回退展示条码 */
+    val size: String = "",
+    val totalStock: Int = 0,
+    /** 条码补货在途 */
+    val inTransitQty: Int = 0,
+    /** 窗口内销量 */
+    val salesQty: Long = 0,
+    val dailySales: BigDecimal = BigDecimal.ZERO,
+    val sellableDays: BigDecimal = BigDecimal.ZERO,
+    /** OUT_OF_STOCK 已断货 / LOW_STOCK 即将断货 / NORMAL 正常 */
+    val status: String = "NORMAL",
+    /** 建议补货数量：覆盖货期销量的库存缺口，款起订量抬升部分按销量占比分摊 */
+    val suggestQty: Int = 0
 ) : Serializable
 
 /** 销量窗口内的平台站点（+ 店铺）销量：聚水潭订单按 platform_site、shop_name 汇总 */
@@ -135,12 +198,13 @@ data class JstBarcodeSalesRow(
     var salesQty: Long = 0
 )
 
-/** 商品/SKU 条码映射 */
+/** 商品/SKU 条码映射（size 仅 SKU 映射有值） */
 data class ProductBarcodeRow(
     var barcode: String = "",
     var msn: String = "",
     var osn: String = "",
-    var productName: String = ""
+    var productName: String = "",
+    var size: String = ""
 )
 
 /** 库存快照按条码汇总 */
@@ -201,10 +265,11 @@ data class StockoutIgnoreRequest(
     val ignored: Boolean = true
 )
 
-/** 保存货号备注：remark 为空表示清空 */
+/** 保存货号备注：remark 为空表示清空；expireAt 为 yyyy-MM-dd，缺省按 15 天后过期 */
 data class StockoutRemarkRequest(
     val msn: String = "",
-    val remark: String = ""
+    val remark: String = "",
+    val expireAt: String? = null
 )
 
 /** 修改款维度补货属性（货期 / 是否可补），仅更新传入字段 */
@@ -212,6 +277,22 @@ data class StockoutReplenishRequest(
     val osn: String = "",
     val leadTimeDays: Int? = null,
     val replenishable: Boolean? = null
+)
+
+/** 补货在途明细（inventory_in_transit 原始行，支持人工维护） */
+data class InTransitRow(
+    val barcode: String = "",
+    val expectedDate: String = "",
+    val qty: Int = 0,
+    val importedBy: String? = null,
+    val importedAt: LocalDateTime? = null
+) : Serializable
+
+/** 人工维护补货在途：qty 为 0 表示删除该条码在该回货日期的记录 */
+data class InTransitSaveRequest(
+    val barcode: String = "",
+    val expectedDate: String = "",
+    val qty: Int = 0
 )
 
 /** 首页库存看板 */

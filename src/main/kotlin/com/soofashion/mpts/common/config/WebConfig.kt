@@ -16,17 +16,19 @@ class WebConfig(
         val payCallback = arrayOf("/api/pay/notify/**", "/api/pay/return/**")
         // MCP 客户端为外部程序，无法携带站点专有头与签名，由 MCP 端点自身校验 Bearer 令牌
         val mcp = arrayOf("/api/mcp", "/api/mcp/**")
+        // 金山文档 OAuth2 回调由 WPS 服务器重定向而来，无法携带站点头与签名，回调内校验 state
+        val wpsCallback = arrayOf("/api/wps/callback")
 
         // ERROR 转发不参与来源/签名校验，否则真实的 404/500 会被改写成 403
         // 第一个拦截器：来源校验
         registry.addInterceptor(originInterceptor)
             .addPathPatterns("/**")
-            .excludePathPatterns("/static/**", "/uploads/**", "/error", *payCallback, *mcp)
+            .excludePathPatterns("/static/**", "/uploads/**", "/error", *payCallback, *mcp, *wpsCallback)
 
         // 第二个拦截器：签名校验（单独注册）
         registry.addInterceptor(signInterceptor)
             .addPathPatterns("/**")
-            .excludePathPatterns("/static/**", "/uploads/**", "/error", *payCallback, *mcp)
+            .excludePathPatterns("/static/**", "/uploads/**", "/error", *payCallback, *mcp, *wpsCallback)
     }
 
     override fun addResourceHandlers(registry: ResourceHandlerRegistry) {

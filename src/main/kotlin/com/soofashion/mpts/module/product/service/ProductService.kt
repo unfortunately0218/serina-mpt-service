@@ -204,7 +204,22 @@ class ProductService(
         request.replenishable?.let { update.set("replenishable", it) }
         request.leadTimeDays?.let { update.set("lead_time_days", it) }
         request.replenishMoq?.let { update.set("replenish_moq", it) }
-        return productMapper.update(null, update)
+        val changed = productMapper.update(null, update)
+        // 是否可补按颜色级维护：款级批量修改后同步全部 SKU，避免编辑页与列表口径不一致
+        request.replenishable?.let { flag ->
+            val osns = productMapper.selectList(
+                QueryWrapper<ProductEntity>().select("osn").`in`("id", request.ids)
+            ).map { it.osn }.filter { it.isNotBlank() }
+            if (osns.isNotEmpty()) {
+                productSkuMapper.update(
+                    null,
+                    com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ProductSkuEntity>()
+                        .`in`("osn", osns)
+                        .set("replenishable", flag)
+                )
+            }
+        }
+        return changed
     }
 
     private fun validateLeadTime(days: Int) {
@@ -289,6 +304,11 @@ class ProductService(
         seasons: List<String>? = null,
         offlineStyle: Boolean? = null,
         clearance: Boolean? = null,
+        replenishable: Boolean? = null,
+        leadTimeMin: Int? = null,
+        leadTimeMax: Int? = null,
+        moqMin: Int? = null,
+        moqMax: Int? = null,
         sortField: String? = null,
         sortOrder: String? = null
     ): Page<ProductListVO> {
@@ -306,7 +326,10 @@ class ProductService(
             aikucunUploaded = aikucunUploaded, tags = tags,
             salesTier = salesTier, exclusivePlatform = exclusivePlatform, reservedPlatform = reservedPlatform,
             osnRestrict = seasonOsns, offlineStyle = offlineStyle, offlinePrefixes = offlinePrefixes,
-            clearance = clearance
+            clearance = clearance,
+            replenishable = replenishable,
+            leadTimeMin = leadTimeMin, leadTimeMax = leadTimeMax,
+            moqMin = moqMin, moqMax = moqMax
         )
 
         val field = sortField?.trim()
@@ -382,6 +405,7 @@ class ProductService(
                 listThumb = cover?.thumbUrl,
                 listImageId = cover?.image?.id,
                 skuStatus = snapshot?.overallStatus ?: product.status,
+                replenishable = product.replenishable && (snapshot?.allReplenishable ?: true),
                 msnStatuses = snapshot?.msnStatuses ?: emptyList(),
                 shelfProductCode = snapshot?.shelfProductCode ?: product.productCode,
                 shopStatus = when {
@@ -701,7 +725,12 @@ class ProductService(
         osnRestrict: List<String>? = null,
         offlineStyle: Boolean? = null,
         offlinePrefixes: List<String>? = null,
-        clearance: Boolean? = null
+        clearance: Boolean? = null,
+        replenishable: Boolean? = null,
+        leadTimeMin: Int? = null,
+        leadTimeMax: Int? = null,
+        moqMin: Int? = null,
+        moqMax: Int? = null
     ): QueryWrapper<ProductEntity> {
         val wrapper = QueryWrapper<ProductEntity>()
         if (!ids.isNullOrEmpty()) {
@@ -780,6 +809,23 @@ class ProductService(
                     if (clearance) CLEARANCE_EXISTS_SQL else "NOT $CLEARANCE_EXISTS_SQL"
                 )
             }
+
+            // 是否可补：款级可补且全部颜色可补（任一 SKU 不可补即不可补），与列表展示口径一致
+            if (replenishable != null) {
+                val skuUnreplenishable =
+                    "EXISTS (SELECT 1 FROM product_sku ps WHERE ps.osn = product.osn AND ps.replenishable = 0)"
+                wrapper.apply(
+                    if (replenishable) {
+                        "(product.replenishable = 1 AND NOT $skuUnreplenishable)"
+                    } else {
+                        "(product.replenishable = 0 OR $skuUnreplenishable)"
+                    }
+                )
+            }
+            if (leadTimeMin != null) wrapper.ge("lead_time_days", leadTimeMin)
+            if (leadTimeMax != null) wrapper.le("lead_time_days", leadTimeMax)
+            if (moqMin != null) wrapper.ge("replenish_moq", moqMin)
+            if (moqMax != null) wrapper.le("replenish_moq", moqMax)
 
             // 线下款：货号前缀命中「主仓（线下款）」分仓规则（线上款取反）
             if (offlineStyle != null && !offlinePrefixes.isNullOrEmpty()) {

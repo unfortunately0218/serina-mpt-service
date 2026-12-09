@@ -160,6 +160,11 @@ class ProductController(
         @RequestParam(required = false) seasons: List<String>? = null,
         @RequestParam(required = false) offlineStyle: Boolean? = null,
         @RequestParam(required = false) clearance: Boolean? = null,
+        @RequestParam(required = false) replenishable: Boolean? = null,
+        @RequestParam(required = false) leadTimeMin: Int? = null,
+        @RequestParam(required = false) leadTimeMax: Int? = null,
+        @RequestParam(required = false) moqMin: Int? = null,
+        @RequestParam(required = false) moqMax: Int? = null,
         @RequestParam(required = false) sortField: String? = null,
         @RequestParam(required = false) sortOrder: String? = null
     ): ResponseResult<Page<ProductListVO>> {
@@ -169,6 +174,9 @@ class ProductController(
                 status, aikucunUploaded, tags,
                 salesTier = salesTier, exclusivePlatform = exclusivePlatform, reservedPlatform = reservedPlatform,
                 seasons = seasons, offlineStyle = offlineStyle, clearance = clearance,
+                replenishable = replenishable,
+                leadTimeMin = leadTimeMin, leadTimeMax = leadTimeMax,
+                moqMin = moqMin, moqMax = moqMax,
                 sortField = sortField, sortOrder = sortOrder
             )
             // 含税成本 / 唯品会底价属敏感字段：按「查看成本」「查看底价」权限分别下发
