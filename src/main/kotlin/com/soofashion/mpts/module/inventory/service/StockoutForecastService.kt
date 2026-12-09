@@ -19,6 +19,7 @@ import com.soofashion.mpts.module.inventory.dto.StockoutForecastPage
 import com.soofashion.mpts.module.inventory.dto.StockoutForecastSummary
 import com.soofashion.mpts.module.inventory.dto.StockoutMsnRow
 import com.soofashion.mpts.module.inventory.dto.StockoutPlatformSales
+import com.soofashion.mpts.module.inventory.dto.StockoutSuggestDetail
 import com.soofashion.mpts.module.inventory.dto.SupplierStockRow
 import com.soofashion.mpts.module.inventory.dto.WarehouseOption
 import com.soofashion.mpts.module.wps.dto.InTransitArrivalOption
@@ -303,6 +304,9 @@ class StockoutForecastService(
                     replenishable = replenishable,
                     replenishMoq = moq,
                     suggestQty = alerts.sumOf { it.suggestQty },
+                    suggestDetails = alerts
+                        .filter { it.suggestQty > 0 }
+                        .map { StockoutSuggestDetail(it.barcode, it.size, it.suggestQty) },
                     productId = product?.productId
                 )
             }
@@ -431,7 +435,10 @@ class StockoutForecastService(
                     status = alertsSeverity(alerts),
                     replenishable = replenishable,
                     replenishMoq = product?.replenishMoq ?: 0,
-                    suggestQty = alerts.sumOf { it.suggestQty }
+                    suggestQty = alerts.sumOf { it.suggestQty },
+                    suggestDetails = alerts
+                        .filter { it.suggestQty > 0 }
+                        .map { StockoutSuggestDetail(it.barcode, it.size, it.suggestQty) }
                 )
             }
             .let { attachCatalogTags(it) }
@@ -1144,13 +1151,19 @@ class StockoutForecastService(
         )
     }
 
-    /** 补货在途明细（人工维护列表）：按条码模糊 / 回货日期过滤，最多 1000 行 */
-    fun inTransitRows(keyword: String?, arrival: List<String>?): List<InTransitRow> {
+    /** 补货在途明细（人工维护列表）：按条码模糊 / 回货日期 / 货号过滤，最多 1000 行 */
+    fun inTransitRows(keyword: String?, arrival: List<String>?, msn: String? = null): List<InTransitRow> {
         val sql = StringBuilder(
             "SELECT barcode, expected_date, qty, imported_by, imported_at FROM inventory_in_transit"
         )
         val conditions = mutableListOf<String>()
         val args = mutableListOf<Any>()
+        msn?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            // inventory_in_transit 与 product_sku 的 barcode 排序规则可能不同，两侧显式指定避免 Illegal mix of collations
+            conditions += "barcode COLLATE utf8mb4_general_ci IN " +
+                "(SELECT barcode COLLATE utf8mb4_general_ci FROM product_sku WHERE msn = ?)"
+            args += it
+        }
         keyword?.trim()?.takeIf { it.isNotEmpty() }?.let {
             conditions += "barcode LIKE ?"
             args += "%$it%"

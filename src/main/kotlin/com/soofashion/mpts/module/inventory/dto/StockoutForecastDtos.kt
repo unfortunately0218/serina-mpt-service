@@ -107,8 +107,18 @@ data class StockoutMsnRow(
     val replenishMoq: Int = 0,
     /** 建议补货数量（款合计）：按条码可售差值汇总后按起订量抬升，不可补时为 0 */
     val suggestQty: Int = 0,
+    /** 建议补货按尺码拆分（仅含建议数 > 0 的尺码），用于列表悬浮查看明细 */
+    val suggestDetails: List<StockoutSuggestDetail> = emptyList(),
     /** 商品库中的款记录 ID；为空表示该款不在商品库，不能在此页修改补货属性 */
     val productId: Long? = null
+) : Serializable
+
+/** 建议补货尺码明细：列表悬浮展示「哪个尺码补多少」 */
+data class StockoutSuggestDetail(
+    val barcode: String = "",
+    /** 尺码，为空时前端回退展示条码 */
+    val size: String = "",
+    val suggestQty: Int = 0
 ) : Serializable
 
 /** 货号下条码明细 */

@@ -207,10 +207,11 @@ class StockoutForecastController(
     @GetMapping("/in-transit")
     fun inTransitRows(
         @RequestParam(required = false) keyword: String? = null,
-        @RequestParam(required = false) arrival: List<String>? = null
+        @RequestParam(required = false) arrival: List<String>? = null,
+        @RequestParam(required = false) msn: String? = null
     ): ResponseResult<List<InTransitRow>> {
         return try {
-            ResponseResult.success(forecastService.inTransitRows(keyword, arrival))
+            ResponseResult.success(forecastService.inTransitRows(keyword, arrival, msn))
         } catch (e: Exception) {
             ResponseResult.error(e.message ?: "查询补货在途明细失败")
         }
