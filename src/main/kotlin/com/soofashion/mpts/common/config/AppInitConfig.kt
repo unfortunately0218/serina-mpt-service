@@ -105,7 +105,8 @@ class AppInitConfig {
         "jst_order.sql",
         "ai_chat.sql",
         "mcp_token.sql",
-        "product_export_scheme.sql"
+        "product_export_scheme.sql",
+        "automation.sql"
     )
 
     /**
@@ -1286,6 +1287,7 @@ class AppInitConfig {
             migrateFunctionViewGrants(jdbcTemplate)
             cleanupObsoletePermissions(jdbcTemplate)
             migrateProductFunctionGrants(jdbcTemplate)
+            migrateAutomationFunctionGrants(jdbcTemplate)
             flattenCompassAnalysisMenu(jdbcTemplate)
         }
     }
@@ -1332,6 +1334,64 @@ class AppInitConfig {
             marker,
             "1",
             "商品功能权限细分迁移标记"
+        )
+    }
+
+    /**
+     * 自动化功能权限细分的一次性迁移：运行、删除、启停、分享从原来粗粒度的查看/管理权限中拆出，
+     * 先给持有旧权限的角色补授新权限，避免升级后原有操作突然不可用；
+     * 已拥有公共脚本库的用户同时补授「管理公共脚本库」，否则将无法继续维护自己的库。
+     */
+    private fun migrateAutomationFunctionGrants(jdbcTemplate: JdbcTemplate) {
+        val marker = "permission.automation-function-split-migrated"
+        val migrated = jdbcTemplate.queryForList(
+            "SELECT config_key FROM sys_config WHERE config_key = ?",
+            String::class.java,
+            marker
+        ).isNotEmpty()
+        if (migrated) return
+
+        val grants = mapOf(
+            "automation:script:view" to listOf("automation:script:run"),
+            "automation:script:manage" to listOf("automation:script:delete"),
+            "automation:schedule:manage" to listOf(
+                "automation:schedule:run",
+                "automation:schedule:toggle",
+                "automation:schedule:share",
+                "automation:schedule:delete"
+            )
+        )
+        grants.forEach { (sourceCode, targetCodes) ->
+            targetCodes.forEach { targetCode ->
+                jdbcTemplate.update(
+                    """
+                    INSERT IGNORE INTO sys_role_permission(role_id, permission_id)
+                    SELECT rp.role_id, np.id
+                    FROM sys_role_permission rp
+                    JOIN sys_permission op ON op.id = rp.permission_id
+                    JOIN sys_permission np ON np.code = ?
+                    WHERE op.code = ?
+                    """.trimIndent(),
+                    targetCode,
+                    sourceCode
+                )
+            }
+        }
+        jdbcTemplate.update(
+            """
+            INSERT IGNORE INTO sys_role_permission(role_id, permission_id)
+            SELECT DISTINCT ur.role_id, p.id
+            FROM automation_library l
+            JOIN sys_user u ON u.username COLLATE utf8mb4_general_ci = l.owner COLLATE utf8mb4_general_ci
+            JOIN sys_user_role ur ON ur.user_id = u.id
+            JOIN sys_permission p ON p.code = 'automation:public:manage'
+            """.trimIndent()
+        )
+        jdbcTemplate.update(
+            "INSERT IGNORE INTO sys_config(config_key, config_value, remark) VALUES(?,?,?)",
+            marker,
+            "1",
+            "自动化功能权限细分迁移标记"
         )
     }
 
@@ -2065,6 +2125,56 @@ class AppInitConfig {
                         MenuPermissionSeed("查询日报表", "ecommerce:daily-report:view", type = 2),
                         MenuPermissionSeed("编辑日报数据", "ecommerce:daily-report:edit", type = 2),
                         MenuPermissionSeed("导出日报表", "ecommerce:daily-report:export", type = 2)
+                    )
+                )
+            )
+        ),
+        MenuPermissionSeed(
+            name = "自动化流程",
+            code = "automation",
+            path = "/automation",
+            children = listOf(
+                MenuPermissionSeed(
+                    name = "脚本库",
+                    code = "automation:script",
+                    path = "/automation/script",
+                    children = listOf(
+                        MenuPermissionSeed("查看脚本", "automation:script:view", type = 2),
+                        MenuPermissionSeed("管理脚本", "automation:script:manage", type = 2),
+                        MenuPermissionSeed("运行脚本", "automation:script:run", type = 2),
+                        MenuPermissionSeed("分享脚本", "automation:script:share", type = 2),
+                        MenuPermissionSeed("删除脚本", "automation:script:delete", type = 2)
+                    )
+                ),
+                MenuPermissionSeed(
+                    name = "定时任务",
+                    code = "automation:schedule",
+                    path = "/automation/schedule",
+                    children = listOf(
+                        MenuPermissionSeed("查看定时任务", "automation:schedule:view", type = 2),
+                        MenuPermissionSeed("管理定时任务", "automation:schedule:manage", type = 2),
+                        MenuPermissionSeed("立即执行定时任务", "automation:schedule:run", type = 2),
+                        MenuPermissionSeed("启停定时任务", "automation:schedule:toggle", type = 2),
+                        MenuPermissionSeed("分享定时任务", "automation:schedule:share", type = 2),
+                        MenuPermissionSeed("删除定时任务", "automation:schedule:delete", type = 2)
+                    )
+                ),
+                MenuPermissionSeed(
+                    name = "公共脚本库",
+                    code = "automation:public",
+                    path = "/automation/public",
+                    children = listOf(
+                        MenuPermissionSeed("查看公共脚本", "automation:public:view", type = 2),
+                        MenuPermissionSeed("复制公共脚本", "automation:public:copy", type = 2),
+                        MenuPermissionSeed("管理公共脚本库", "automation:public:manage", type = 2)
+                    )
+                ),
+                MenuPermissionSeed(
+                    name = "运行记录",
+                    code = "automation:log",
+                    path = "/automation/log",
+                    children = listOf(
+                        MenuPermissionSeed("查看运行记录", "automation:log:view", type = 2)
                     )
                 )
             )

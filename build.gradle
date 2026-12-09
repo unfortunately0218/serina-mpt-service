@@ -98,6 +98,10 @@ dependencies {
     implementation 'com.github.wechatpay-apiv3:wechatpay-java:0.2.12'
 
     implementation "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2"
+
+    // 自动化流程：沙箱 JS 引擎（GraalJS community，宿主访问关闭，带执行超时）
+    implementation 'org.graalvm.polyglot:polyglot:24.2.2'
+    implementation 'org.graalvm.polyglot:js-community:24.2.2'
 }
 
 kotlin {
